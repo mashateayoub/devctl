@@ -52,13 +52,13 @@ This project bundles those jobs into a consistent, auditable interface:
 ## Install
 
 ```bash
-git clone https://github.com/mashateayoub/dev-command-center.git ~/bin/dev-command-center
+git clone https://github.com/mashateayoub/devctl.git ~/bin/devctl
 ```
 
 Or, if you keep personal scripts directly in `~/bin`:
 
 ```bash
-git clone https://github.com/mashateayoub/dev-command-center.git /tmp/devcc
+git clone https://github.com/mashateayoub/devctl.git /tmp/devcc
 cp -r /tmp/devcc/* ~/bin/
 rm -rf /tmp/devcc
 ```
