@@ -1,0 +1,12 @@
+# Runtime state and logs — never committed
+.devctl.log
+*.log
+*.tar.gz
+backups/
+
+# Local editor / OS noise
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

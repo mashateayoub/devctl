@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# devstatus — one glance at this machine: disk, docker, caches, repos, ports.
+#
+# Usage:
+#   devstatus           # the dashboard
+#   devstatus --short    # three lines only (for prompts / status bars)
+#
+# Everything here is read-only. Nothing is deleted. Target runtime: < 5s.
+#
+# Flags:
+#   -s, --short   compact output
+#   -h, --help    show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+SHORT=0
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -s|--short) SHORT=1 ;;
+    *) echo "Unknown flag: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# ---------- disk ----------
+disk_line() {
+  local used total free pct
+  read -r total used free pct <<<"$(df -k / | awk 'NR==2{print $2, $3, $4, $5}')"
+  printf '/ %s used of %s (%s) — %s free' \
+    "$(humanize_kb "$used")" "$(humanize_kb "$total")" "$pct" "$(humanize_kb "$free")"
+}
+
+# ---------- docker ----------
+docker_line() {
+  have docker || { echo "docker not installed"; return; }
+  docker info >/dev/null 2>&1 || { echo "daemon not running"; return; }
+  docker system df --format '{{.Type}}|{{.Reclaimable}}' 2>/dev/null |
+    awk -F'|' '{
+        k=$1; v=$2; sub(/ *\(.*/,"",v); gsub(/ +$/,"",v);
+        if (k=="Images") img=v; else if (k=="Build Cache") cache=v;
+        else if (k=="Local Volumes") vol=v; else if (k=="Containers") ctr=v
+      } END{
+        printf "reclaimable — images %s, cache %s, volumes %s",
+          img, cache, vol
+      }'
+}
+
+# ---------- caches ----------
+caches_line() {
+  local total=0 parts="" name kb
+  for spec in "npm:$HOME/.npm/_cacache" "uv:$HOME/.cache/uv" "pip:$HOME/.cache/pip" \
+              "pw:$HOME/.cache/ms-playwright" "pup:$HOME/.cache/puppeteer"; do
+    name="${spec%%:*}"; p="${spec#*:}"
+    [ -d "$p" ] || continue
+    kb=$(dir_size_kb "$p")
+    total=$((total + kb))
+    parts+="$name $(humanize_kb "$kb"), "
+  done
+  printf '%s — %s total' "${parts%, }" "$(humanize_kb "$total")"
+}
+
+# ---------- repos (parallel, no network) ----------
+repo_stats() {
+  local root="${1:-$HOME}" depth="${2:-5}" tmp
+  tmp=$(mktemp)
+  find "$root" -maxdepth "$depth" \
+    \( -name node_modules -o -name .cache -o -name .npm -o -name .Trash -o -name .local -o -name .config \) -prune -o \
+    -type d -name .git -prune -print 2>/dev/null |
+    sed 's#/\.git$##' |
+    xargs -P 12 -I{} sh -c '
+      d=$(git -C "$1" status --porcelain 2>/dev/null | wc -l)
+      a=$(git -C "$1" rev-list --count "@{u}..HEAD" 2>/dev/null || echo 0)
+      echo "$d $a"
+    ' _ {} >>"$tmp" 2>/dev/null
+  awk '{n++; if($1>0)d++; if($2>0)u++} END{printf "%d|%d|%d", n, d, u}' "$tmp"
+  rm -f "$tmp"
+}
+
+# ---------- ports ----------
+# Same dedup as ports.sh: one line per unique proto:port:pid.
+port_count() {
+  have ss || { echo "-"; return; }
+  ss -tulpnH 2>/dev/null | awk '
+    {
+      proto=$1; port=""; local=""
+      for (i=1; i<=NF; i++) {
+        if ($i ~ /:[0-9]+$/) { local=$i; sub(/.*:/,"",local) ; port=local; break }
+      }
+      pid="?"; if (match($0, /pid=[0-9]+/)) pid=substr($0, RSTART+4, RLENGTH-4)
+      key=proto SUBSEP port SUBSEP pid
+      if (!(key in seen)) { seen[key]=1; n++ }
+    }
+    END { print n+0 }'
+}
+
+# ---------- assemble ----------
+if [ $SHORT -eq 1 ]; then
+  read -r rn rd ru <<<"$(repo_stats | tr '|' ' ')"
+  echo "$(disk_line) · docker: $(docker_line)"
+  echo "repos: ${rn} total, ${rd} dirty, ${ru} unpushed · ports: $(port_count) listening"
+  echo "caches: $(caches_line)"
+  exit 0
+fi
+
+section "Disk"
+echo "  $(disk_line)"
+echo
+
+section "Docker"
+echo "  $(docker_line)"
+echo
+
+section "Developer caches"
+echo "  $(caches_line)"
+echo
+
+section "Repositories"
+read -r rn rd ru <<<"$(repo_stats | tr '|' ' ')"
+echo "  ${rn} repos under ~ · ${rd} dirty · ${ru} with unpushed commits"
+echo "  (details: repos.sh  ·  dirty only: repos.sh --dirty)"
+echo
+
+section "Ports"
+echo "  $(port_count) listening sockets"
+echo "  (details: ports.sh)"
+echo
+
+section "Recent devctl activity"
+if [ -f "$DEVCTL_LOG" ]; then
+  tail -n 3 "$DEVCTL_LOG" | sed 's/^/  /'
+else
+  echo "  (no log yet)"
+fi
