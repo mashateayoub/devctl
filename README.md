@@ -143,6 +143,10 @@ Parses `ss -tulpnH`, de-duplicates by protocol/port/PID, and resolves each proce
 
 Archives existing dotfiles (`.zshrc`, `.bashrc`, `.profile`, `.gitconfig`, `.config/gh`, `.config/git`, `.config/htop`, and others) plus `~/bin` into `~/backups/config-YYYY-MM-DD.tar.gz`. Keeps the last five archives by default (`--keep N` to change). Set `DEVCTL_BACKUP_DIR` to write elsewhere.
 
+## Roadmap
+
+Twelve more tools are planned across five milestones: machine diagnostics, deeper reclamation, repository protection, and daily workflow helpers. See [ROADMAP.md](ROADMAP.md) and the [milestones](https://github.com/mashateayoub/devctl/milestones).
+
 ## Safety model
 
 1. **Dry run by default.** Without `--yes`, every tool only reports — it does not delete, prune, or write.
