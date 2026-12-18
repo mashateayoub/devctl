@@ -32,11 +32,11 @@ Every new tool keeps the same contract: read-only by default, `--yes` to act, no
 
 ### v0.4 — Protect the repo
 
-- [ ] `git-audit` — per-repo: unpushed commits, detached HEAD, missing upstream, merged branches, large blobs, tracked junk. → [#7](https://github.com/mashateayoub/devctl/issues/7)
+- [x] `git-audit` — per-repo: unpushed commits, detached HEAD, missing upstream, merged branches, large blobs, tracked junk. → [#7](https://github.com/mashateayoub/devctl/issues/7)
   → Verify: `./git-audit ~/bin` reports clean; a scratch repo with one unpushed commit is flagged.
-- [ ] `secretscan` — high-signal secret patterns in the working tree and staged files; exit 1 on a hit. → [#8](https://github.com/mashateayoub/devctl/issues/8)
+- [x] `secretscan` — high-signal secret patterns in the working tree and staged files; exit 1 on a hit. → [#8](https://github.com/mashateayoub/devctl/issues/8)
   → Verify: `./secretscan --staged` flags a fake AWS key; a clean tree exits 0; `--help` lists the patterns.
-- [ ] `guard` — pre-commit gate: secrets, large files, conflict markers, debug leftovers; `--install` writes the hook. → [#9](https://github.com/mashateayoub/devctl/issues/9)
+- [x] `guard` — pre-commit gate: secrets, large files, conflict markers, debug leftovers; `--install` writes the hook. → [#9](https://github.com/mashateayoub/devctl/issues/9)
   → Verify: `./guard --install` creates `.git/hooks/pre-commit`; a staged `console.log` blocks the commit.
 
 ### v0.5 — Daily driver

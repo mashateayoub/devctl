@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# guard — pre-commit gate for staged files.
+#
+# Usage:
+#   guard                  # check staged files (exit 1 blocks the commit)
+#   guard --install        # write a managed pre-commit hook in this repo
+#   guard --force --install  # overwrite a hook guard does not own
+#   guard --uninstall      # remove the hook only if guard installed it
+#   guard --no-debug       # skip debug-leftover checks
+#   guard --max-size 2M    # change the large-file limit (default 5M)
+#
+# Checks on staged files:
+#   secrets        shared secretscan --staged patterns
+#   large files    blobs larger than --max-size
+#   conflict       merge conflict markers
+#   debug          console.log, debugger, binding.pry, dbg!(, Python print(
+#   whitespace     trailing whitespace / missing final newline (warn only)
+#
+# The installed hook is a normal git hook: git commit --no-verify bypasses it.
+# Works from any subdirectory of the repository. Read-only unless installing
+# or uninstalling the hook.
+# Exit codes: 0 pass/uninstalled, 1 blocked/refused, 2 usage error.
+#
+# Flags:
+#   --install           install .git/hooks/pre-commit for this repo
+#   --uninstall         remove the hook if it carries the guard marker
+#   -f, --force         with --install, overwrite a foreign pre-commit hook
+#   --max-size SIZE     large-file threshold (default 5M; K/M/G/T suffixes)
+#   --no-secrets        skip the secretscan check
+#   --no-large          skip the large-file check
+#   --no-debug          skip the debug-leftover check
+#   -q, --quiet         accepted for compatibility
+#   -h, --help          show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+SCRIPT="$(readlink -f "$0")"
+SCRIPT_DIR="$(dirname "$SCRIPT")"
+MARKER="# devctl-guard: managed pre-commit hook"
+
+INSTALL=0
+UNINSTALL=0
+FORCE=0
+MAX_SIZE="5M"
+CHECK_SECRETS=1
+CHECK_LARGE=1
+CHECK_DEBUG=1
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+parse_size() {
+  local s="$1" mult=1
+  case "$s" in
+    *[kK]) mult=1024; s=${s%?} ;;
+    *[mM]) mult=$((1024 ** 2)); s=${s%?} ;;
+    *[gG]) mult=$((1024 ** 3)); s=${s%?} ;;
+    *[tT]) mult=$((1024 ** 4)); s=${s%?} ;;
+  esac
+  case "$s" in ''|*[!0-9]*) return 1 ;; esac
+  echo $((10#$s * mult))
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    --install)      INSTALL=1 ;;
+    --uninstall)    UNINSTALL=1 ;;
+    -f|--force)     FORCE=1 ;;
+    --max-size)     need_val "$1" $#; MAX_SIZE="$2"; shift ;;
+    --max-size=*)   MAX_SIZE="${1#*=}" ;;
+    --no-secrets)   CHECK_SECRETS=0 ;;
+    --no-large)     CHECK_LARGE=0 ;;
+    --no-debug)     CHECK_DEBUG=0 ;;
+    --)             shift; break ;;
+    -*)             echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)              echo "Unexpected argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [ "$INSTALL" -eq 1 ] && [ "$UNINSTALL" -eq 1 ]; then
+  echo "--install and --uninstall cannot be combined" >&2
+  exit 2
+fi
+MAX_SIZE_BYTES=$(parse_size "$MAX_SIZE") || {
+  echo "--max-size: invalid size '$MAX_SIZE' (use K/M/G/T)" >&2
+  exit 2
+}
+have git || { echo "git not found" >&2; exit 2; }
+TOP=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "Not a git repository: $(pwd)" >&2
+  exit 2
+}
+HOOK_PATH=$(git -C "$TOP" rev-parse --git-path hooks/pre-commit 2>/dev/null)
+case "$HOOK_PATH" in
+  /*) ;;
+  *)  HOOK_PATH="$TOP/$HOOK_PATH" ;;
+esac
+
+hook_owned() {
+  [ -f "$HOOK_PATH" ] && grep -qF -- "$MARKER" "$HOOK_PATH" 2>/dev/null
+}
+
+# --- install / uninstall ----------------------------------------------------
+if [ "$INSTALL" -eq 1 ]; then
+  if [ -e "$HOOK_PATH" ] && ! hook_owned && [ "$FORCE" -ne 1 ]; then
+    echo "Refusing to overwrite existing hook: $HOOK_PATH" >&2
+    echo "Re-run with --force to replace it." >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$HOOK_PATH")" || { echo "Cannot create hook directory" >&2; exit 1; }
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '%s\n' "$MARKER"
+    printf 'exec %q "$@"\n' "$SCRIPT"
+  } >"$HOOK_PATH" || { echo "Cannot write hook: $HOOK_PATH" >&2; exit 1; }
+  chmod +x "$HOOK_PATH" || { echo "Cannot chmod hook: $HOOK_PATH" >&2; exit 1; }
+  echo "Installed pre-commit hook: $HOOK_PATH"
+  devctl_log "installed pre-commit hook $HOOK_PATH"
+  exit 0
+fi
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  if [ ! -e "$HOOK_PATH" ]; then
+    echo "No pre-commit hook installed."
+    exit 0
+  fi
+  if ! hook_owned; then
+    echo "Refusing to remove foreign hook (no guard marker): $HOOK_PATH" >&2
+    exit 1
+  fi
+  rm -f -- "$HOOK_PATH" || { echo "Cannot remove hook: $HOOK_PATH" >&2; exit 1; }
+  echo "Removed pre-commit hook: $HOOK_PATH"
+  devctl_log "uninstalled pre-commit hook $HOOK_PATH"
+  exit 0
+fi
+
+# --- staged checks ----------------------------------------------------------
+FAILS=0
+WARNS=0
+fail() { FAILS=$((FAILS + 1)); printf '%s %s\n' "$(paint fail FAIL)" "$*"; }
+warn() { WARNS=$((WARNS + 1)); printf '%s %s\n' "$(paint warn WARN)" "$*"; }
+
+mapfile -d '' -t FILES < <(
+  git -C "$TOP" diff --cached --name-only --diff-filter=ACMR -z 2>/dev/null
+)
+
+if [ "${#FILES[@]}" -eq 0 ]; then
+  echo "No staged files."
+  devctl_log "guard: 0 staged files"
+  exit 0
+fi
+
+if [ "$CHECK_SECRETS" -eq 1 ]; then
+  SECRETSCAN="$SCRIPT_DIR/secretscan"
+  [ -x "$SECRETSCAN" ] || SECRETSCAN=$(command -v secretscan 2>/dev/null || true)
+  if [ -z "$SECRETSCAN" ] || [ ! -x "$SECRETSCAN" ]; then
+    fail "secrets: secretscan not found"
+  else
+    out=$(cd "$TOP" && "$SECRETSCAN" --staged 2>&1)
+    rc=$?
+    if [ "$rc" -eq 1 ]; then
+      while IFS= read -r line; do
+        [ -n "$line" ] && fail "secret: $line"
+      done <<<"$out"
+    elif [ "$rc" -ne 0 ]; then
+      fail "secrets: secretscan failed (exit $rc): $out"
+    fi
+  fi
+fi
+
+if [ "$CHECK_LARGE" -eq 1 ]; then
+  for f in "${FILES[@]}"; do
+    size=$(git -C "$TOP" cat-file -s ":$f" 2>/dev/null) || continue
+    if [ "$size" -gt "$MAX_SIZE_BYTES" ]; then
+      fail "$f: $(humanize "$size") exceeds --max-size $(humanize "$MAX_SIZE_BYTES")"
+    fi
+  done
+fi
+
+is_binary() {
+  [ -s "$1" ] || return 1
+  local bytes nonzero
+  bytes=$(wc -c <"$1")
+  nonzero=$(LC_ALL=C tr -d '\0' <"$1" | wc -c)
+  [ "$nonzero" -lt "$bytes" ]
+}
+
+TMP=$(mktemp) || { echo "mktemp failed" >&2; exit 2; }
+trap 'rm -f -- "$TMP"' EXIT
+
+for f in "${FILES[@]}"; do
+  git -C "$TOP" cat-file blob ":$f" >"$TMP" 2>/dev/null || continue
+  [ -s "$TMP" ] || continue
+  is_binary "$TMP" && continue
+
+  # merge conflict markers (require a start/end marker to avoid markdown ===)
+  if grep -qE '^(<<<<<<<|>>>>>>>)' -- "$TMP" 2>/dev/null; then
+    while IFS= read -r ln; do
+      [ -n "$ln" ] || continue
+      fail "$f:$ln: merge conflict marker"
+    done < <(grep -nE '^(<<<<<<<|=======|>>>>>>>)' -- "$TMP" 2>/dev/null | cut -d: -f1)
+  fi
+
+  # debug leftovers
+  if [ "$CHECK_DEBUG" -eq 1 ]; then
+    while IFS= read -r hit; do
+      [ -n "$hit" ] || continue
+      ln=${hit%%:*}
+      fail "$f:$ln: debug leftover: $(printf '%s' "${hit#*:}" | sed -e 's/^[[:space:]]*//')"
+    done < <(grep -nIE -e 'console\.log' -e '\bdebugger\b' -e 'binding\.pry' -e 'dbg!\(' -- "$TMP" 2>/dev/null)
+    case "$f" in
+      *.py)
+        while IFS= read -r hit; do
+          [ -n "$hit" ] || continue
+          ln=${hit%%:*}
+          fail "$f:$ln: debug leftover: $(printf '%s' "${hit#*:}" | sed -e 's/^[[:space:]]*//')"
+        done < <(grep -nIE -e 'print\(' -- "$TMP" 2>/dev/null)
+        ;;
+    esac
+  fi
+
+  # whitespace warnings (never block)
+  while IFS= read -r ln; do
+    [ -n "$ln" ] || continue
+    warn "$f:$ln: trailing whitespace"
+  done < <(grep -nE '[[:blank:]]+$' -- "$TMP" 2>/dev/null | cut -d: -f1)
+  if [ -n "$(tail -c 1 -- "$TMP")" ]; then
+    warn "$f: missing final newline"
+  fi
+done
+
+devctl_log "guard: ${#FILES[@]} staged file(s), $FAILS blocking, $WARNS warning(s)"
+if [ "$FAILS" -gt 0 ]; then
+  echo "guard: blocked — $FAILS issue(s), $WARNS warning(s). Commit aborted (use --no-verify to bypass)."
+  exit 1
+fi
+if [ "$WARNS" -gt 0 ]; then
+  echo "guard: passed with $WARNS warning(s)."
+else
+  echo "guard: all checks passed."
+fi
+exit 0

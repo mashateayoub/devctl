@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+# git-audit — read-only audit of git repos: unpushed work, junk, and risks.
+#
+# Usage:
+#   git-audit                  # audit the repo containing the current directory
+#   git-audit [dir]            # audit one repo
+#   git-audit --all            # walk $HOME like repos.sh
+#   git-audit --all --json     # one JSON array of findings
+#
+# Findings per repo: unpushed commits and branches with no upstream (high),
+# detached HEAD (medium), tracked .env files (high), tracked junk dirs or
+# files > 10 MB (medium), branches merged into the default branch, top 5
+# large blobs in history, and missing .gitignore for the detected stack (low).
+#
+# Read-only: never fetches, pushes, or rewrites history. No --yes needed.
+# Exit codes: 0 no high findings, 1 high findings exist, 2 usage error.
+#
+# Flags:
+#   -a, --all             audit every repo under --root
+#   -r, --root DIR        scan root for --all (default: $HOME)
+#   -m, --maxdepth N      directory search depth for --all (default: 5)
+#   -c, --max-commits N   history commits to scan for blobs (default: 200)
+#   -j, --json            emit findings as a JSON array
+#   -h, --help            show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+ALL=0
+ROOT="$HOME"
+MAXDEPTH=5
+MAX_COMMITS=200
+JSON=0
+TARGET=""
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -a|--all)          ALL=1 ;;
+    -r|--root)         need_val "$1" $#; ROOT="$2"; shift ;;
+    --root=*)          ROOT="${1#*=}" ;;
+    -m|--maxdepth)     need_val "$1" $#; MAXDEPTH="$2"; shift ;;
+    --maxdepth=*)      MAXDEPTH="${1#*=}" ;;
+    -c|--max-commits)  need_val "$1" $#; MAX_COMMITS="$2"; shift ;;
+    --max-commits=*)   MAX_COMMITS="${1#*=}" ;;
+    -j|--json)         JSON=1 ;;
+    --)                shift; break ;;
+    -*)                echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)                 [ -n "$TARGET" ] && { echo "Unexpected argument: $1 (try --help)" >&2; exit 2; }
+                       TARGET="$1" ;;
+  esac
+  shift
+done
+
+case "$MAXDEPTH" in ''|*[!0-9]*) echo "--maxdepth must be a non-negative integer" >&2; exit 2 ;; esac
+case "$MAX_COMMITS" in ''|*[!0-9]*) echo "--max-commits must be a positive integer" >&2; exit 2 ;; esac
+[ "$MAX_COMMITS" -ge 1 ] || { echo "--max-commits must be a positive integer" >&2; exit 2; }
+have git || { echo "git not found" >&2; exit 2; }
+if [ "$ALL" -eq 1 ] && [ -n "$TARGET" ]; then
+  echo "Use either [dir] or --all, not both (try --help)" >&2; exit 2
+fi
+
+jesc() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/}
+  printf '%s' "$s"
+}
+
+GIT=(git -c core.quotePath=false --no-optional-locks)
+MAX_BLOB_BYTES=$((1024 * 1024))
+LARGE_FILE_BYTES=$((10 * 1024 * 1024))
+
+F_REPO=()
+F_SEV=()
+F_CODE=()
+F_DETAIL=()
+HIGH_N=0
+MED_N=0
+LOW_N=0
+
+emit_finding() {
+  local repo="$1" sev="$2" code="$3" detail="$4"
+  F_REPO+=("$repo")
+  F_SEV+=("$sev")
+  F_CODE+=("$code")
+  F_DETAIL+=("$detail")
+  case "$sev" in
+    high)   HIGH_N=$((HIGH_N + 1)) ;;
+    medium) MED_N=$((MED_N + 1)) ;;
+    low)    LOW_N=$((LOW_N + 1)) ;;
+  esac
+}
+
+# --- collect repos ----------------------------------------------------------
+REPOS=()
+if [ "$ALL" -eq 1 ]; then
+  [ -d "$ROOT" ] || { echo "Not a directory: $ROOT" >&2; exit 2; }
+  mapfile -t GITDIRS < <(
+    find "$ROOT" -maxdepth "$MAXDEPTH" \
+      \( -name node_modules -o -name .cache -o -name .npm -o -name .Trash -o -name Trash -o -name .local -o -name .config \) -prune -o \
+      -type d -name .git -prune -print 2>/dev/null | sort
+  )
+  for g in "${GITDIRS[@]}"; do
+    REPOS+=("$(dirname "$g")")
+  done
+else
+  [ -n "$TARGET" ] || TARGET="."
+  [ -d "$TARGET" ] || { echo "Not a directory: $TARGET" >&2; exit 2; }
+  top=$("${GIT[@]}" -C "$TARGET" rev-parse --show-toplevel 2>/dev/null) || top=""
+  if [ -z "$top" ]; then
+    echo "Not a git repository: $TARGET" >&2
+    exit 2
+  fi
+  REPOS+=("$top")
+fi
+
+audit_repo() {
+  local repo="$1"
+  local -a TRACKED=()
+  local -a MERGED=()
+  local branch sha br up ahead default_branch ref b
+  local f base category count example size bsize bpath
+  local otype osize rest
+  local -a BLOB_LINES=()
+  local -A JUNK_COUNT=()
+  local -A JUNK_EXAMPLE=()
+  local JUNK_ORDER=(node_modules dist build .next out __pycache__ target coverage .venv)
+  local -a stacks=()
+
+  # --- branches: upstream and unpushed work ---
+  while IFS=$'\t' read -r br up; do
+    [ -z "$br" ] && continue
+    if [ -z "$up" ]; then
+      emit_finding "$repo" high no-upstream "branch $br has no upstream"
+      continue
+    fi
+    if "${GIT[@]}" -C "$repo" rev-parse --verify --quiet "${up}^{commit}" >/dev/null 2>&1; then
+      ahead=$("${GIT[@]}" -C "$repo" rev-list --count "$up..$br" 2>/dev/null) || ahead=0
+      if [ "${ahead:-0}" -gt 0 ]; then
+        emit_finding "$repo" high unpushed "branch $br is $ahead commit(s) ahead of $up"
+      fi
+    else
+      emit_finding "$repo" high no-upstream "branch $br upstream $up is missing"
+    fi
+  done < <("${GIT[@]}" -C "$repo" for-each-ref --format=$'%(refname:short)\t%(upstream:short)' refs/heads 2>/dev/null)
+
+  # --- detached HEAD ---
+  branch=$("${GIT[@]}" -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null) || branch=""
+  if [ "$branch" = "HEAD" ]; then
+    sha=$("${GIT[@]}" -C "$repo" rev-parse --short HEAD 2>/dev/null) || sha=""
+    emit_finding "$repo" medium detached-head "HEAD detached at ${sha:-unknown}"
+  fi
+
+  # --- default branch + merged branches ---
+  default_branch=""
+  ref=$("${GIT[@]}" -C "$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null) || ref=""
+  [ -n "$ref" ] && default_branch="${ref#origin/}"
+  if [ -z "$default_branch" ]; then
+    for b in main master; do
+      if "${GIT[@]}" -C "$repo" show-ref --verify --quiet "refs/heads/$b"; then
+        default_branch="$b"
+        break
+      fi
+    done
+    [ -z "$default_branch" ] && [ -n "$branch" ] && [ "$branch" != "HEAD" ] && default_branch="$branch"
+  fi
+  if [ -n "$default_branch" ] && "${GIT[@]}" -C "$repo" rev-parse --verify --quiet "$default_branch^{commit}" >/dev/null 2>&1; then
+    while IFS= read -r b; do
+      [ -z "$b" ] && continue
+      [ "$b" = "$default_branch" ] && continue
+      [ "$b" = "HEAD" ] && continue
+      case "$b" in '(HEAD detached'*) continue ;; esac
+      MERGED+=("$b")
+    done < <("${GIT[@]}" -C "$repo" branch --merged "$default_branch" --format='%(refname:short)' 2>/dev/null)
+    for b in "${MERGED[@]}"; do
+      emit_finding "$repo" low merged-branch "branch $b is merged into $default_branch"
+    done
+  fi
+
+  # --- large blobs in history (bounded by --max-commits) ---
+  if "${GIT[@]}" -C "$repo" rev-parse --verify --quiet HEAD^{commit} >/dev/null 2>&1; then
+    while IFS='|' read -r otype osize rest; do
+      [ "$otype" = "blob" ] || continue
+      case "$osize" in ''|*[!0-9]*) continue ;; esac
+      [ "$osize" -ge "$MAX_BLOB_BYTES" ] || continue
+      rest="${rest# }"
+      [ -n "$rest" ] || rest="(unknown path)"
+      BLOB_LINES+=("$osize"$'\t'"$rest")
+    done < <("${GIT[@]}" -C "$repo" rev-list --objects --max-count="$MAX_COMMITS" HEAD 2>/dev/null \
+      | "${GIT[@]}" -C "$repo" cat-file --batch-check='%(objecttype)|%(objectsize)|%(rest)' 2>/dev/null)
+    if [ "${#BLOB_LINES[@]}" -gt 0 ]; then
+      while IFS=$'\t' read -r bsize bpath; do
+        [ -n "$bpath" ] || continue
+        [ "$bpath" = "(unknown path)" ] || bpath="$bpath"
+        emit_finding "$repo" low large-blob "$bpath ($(humanize "$bsize"))"
+      done < <(printf '%s\n' "${BLOB_LINES[@]}" | sort -t $'\t' -k1,1nr | head -n 5)
+    fi
+  fi
+
+  # --- tracked files ---
+  mapfile -d '' -t TRACKED < <("${GIT[@]}" -C "$repo" ls-files -z 2>/dev/null)
+  for f in "${TRACKED[@]}"; do
+    base="${f##*/}"
+    case "$base" in
+      .env|.env.*)
+        case "$base" in
+          *.example|*.sample|*.template|*.dist) ;;
+          *) emit_finding "$repo" high tracked-env "tracked .env file: $f" ;;
+        esac
+        ;;
+    esac
+
+    category=""
+    case "/$f/" in
+      */node_modules/*) category=node_modules ;;
+      */dist/*)         category=dist ;;
+      */build/*)        category=build ;;
+      */.next/*)        category=.next ;;
+      */out/*)          category=out ;;
+      */__pycache__/*)  category=__pycache__ ;;
+      */target/*)       category=target ;;
+      */coverage/*)     category=coverage ;;
+      */.venv/*)        category=.venv ;;
+    esac
+    if [ -n "$category" ]; then
+      JUNK_COUNT[$category]=$(( ${JUNK_COUNT[$category]:-0} + 1 ))
+      [ -n "${JUNK_EXAMPLE[$category]:-}" ] || JUNK_EXAMPLE[$category]="$f"
+    fi
+
+    if [ -f "$repo/$f" ] && [ ! -L "$repo/$f" ]; then
+      size=$(stat -c %s "$repo/$f" 2>/dev/null) || size=""
+      case "$size" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$size" -gt "$LARGE_FILE_BYTES" ]; then
+            emit_finding "$repo" medium tracked-large-file "$f ($(humanize "$size"))"
+          fi
+          ;;
+      esac
+    fi
+  done
+
+  for category in "${JUNK_ORDER[@]}"; do
+    count="${JUNK_COUNT[$category]:-0}"
+    [ "$count" -gt 0 ] || continue
+    emit_finding "$repo" medium tracked-junk \
+      "$count tracked file(s) under $category/ (e.g. ${JUNK_EXAMPLE[$category]})"
+  done
+
+  # --- missing .gitignore for the detected stack ---
+  for f in package.json requirements.txt pyproject.toml Cargo.toml go.mod Gemfile composer.json pom.xml build.gradle build.gradle.kts; do
+    [ -f "$repo/$f" ] || continue
+    case "$f" in
+      package.json) stacks+=(node) ;;
+      requirements.txt|pyproject.toml) stacks+=(python) ;;
+      Cargo.toml) stacks+=(rust) ;;
+      go.mod) stacks+=(go) ;;
+      Gemfile) stacks+=(ruby) ;;
+      composer.json) stacks+=(php) ;;
+      pom.xml|build.gradle|build.gradle.kts) stacks+=(java) ;;
+    esac
+  done
+  if [ "${#stacks[@]}" -gt 0 ] && [ ! -e "$repo/.gitignore" ]; then
+    local stack_str
+    stack_str=$(printf '%s,' "${stacks[@]}")
+    stack_str="${stack_str%,}"
+    emit_finding "$repo" low missing-gitignore "no .gitignore (detected stack: $stack_str)"
+  fi
+}
+
+for repo in "${REPOS[@]}"; do
+  [ -d "$repo" ] || continue
+  audit_repo "$repo"
+done
+
+TOTAL_F=$(( ${#F_REPO[@]} ))
+
+if [ "$JSON" -eq 1 ]; then
+  printf '[\n'
+  for i in "${!F_REPO[@]}"; do
+    [ "$i" -gt 0 ] && printf ',\n'
+    printf '{"repo":"%s","severity":"%s","code":"%s","detail":"%s"}' \
+      "$(jesc "${F_REPO[$i]}")" "$(jesc "${F_SEV[$i]}")" \
+      "$(jesc "${F_CODE[$i]}")" "$(jesc "${F_DETAIL[$i]}")"
+  done
+  printf '\n]\n'
+else
+  if [ "$TOTAL_F" -eq 0 ]; then
+    echo "No findings in ${#REPOS[@]} repo(s)."
+  else
+    last_repo=""
+    for i in "${!F_REPO[@]}"; do
+      r="${F_REPO[$i]}"
+      if [ "$r" != "$last_repo" ]; then
+        disp="${r/#$HOME/~}"
+        printf '\n%s\n' "$disp"
+        last_repo="$r"
+      fi
+      case "${F_SEV[$i]}" in
+        high)   sp=$(paint fail HIGH) ;;
+        medium) sp=$(paint warn MED) ;;
+        *)      sp=$(paint dim LOW) ;;
+      esac
+      printf '  %-12s %-19s %s\n' "$sp" "${F_CODE[$i]}" "${F_DETAIL[$i]}"
+    done
+    printf '\n%d repo(s) audited · %d finding(s) · %d high · %d medium · %d low\n' \
+      "${#REPOS[@]}" "$TOTAL_F" "$HIGH_N" "$MED_N" "$LOW_N"
+  fi
+fi
+
+devctl_log "audited ${#REPOS[@]} repo(s) (max-commits=$MAX_COMMITS); $TOTAL_F finding(s), $HIGH_N high"
+
+[ "$HIGH_N" -gt 0 ] && exit 1
+exit 0
