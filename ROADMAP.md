@@ -23,11 +23,11 @@ Every new tool keeps the same contract: read-only by default, `--yes` to act, no
 
 ### v0.3 — Reclaim more
 
-- [ ] `bigfiles` — files above a size threshold with age filters and safe excludes. → [#4](https://github.com/mashateayoub/devctl/issues/4)
+- [x] `bigfiles` — files above a size threshold with age filters and safe excludes. → [#4](https://github.com/mashateayoub/devctl/issues/4)
   → Verify: `./bigfiles --min 500M` lists only larger files; `--older-than 90d` filters; `--json` pipes into `jq`.
-- [ ] `dupes` — duplicate groups by size then hash, ranked by wasted bytes. Reports only; never deletes. → [#5](https://github.com/mashateayoub/devctl/issues/5)
+- [x] `dupes` — duplicate groups by size then hash, ranked by wasted bytes. Reports only; never deletes. → [#5](https://github.com/mashateayoub/devctl/issues/5)
   → Verify: two identical seeded files are reported once; `node_modules`, `.git`, and `.cache` are skipped.
-- [ ] `stale-repos` — repos untouched for N days, missing remotes, merged branches, oversized `.git` directories. → [#6](https://github.com/mashateayoub/devctl/issues/6)
+- [x] `stale-repos` — repos untouched for N days, missing remotes, merged branches, oversized `.git` directories. → [#6](https://github.com/mashateayoub/devctl/issues/6)
   → Verify: `./stale-repos --days 60` matches a known old repo; `--json` is valid JSON.
 
 ### v0.4 — Protect the repo

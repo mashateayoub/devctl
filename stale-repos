@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# stale-repos — abandoned repos, dead remotes, merged branches, fat .git dirs.
+#
+# Usage:
+#   stale-repos                  # scan $HOME, flag repos with no commits in 60 days
+#   stale-repos --days 90        # change the staleness threshold
+#   stale-repos --max-git 1G     # flag .git dirs larger than SIZE
+#   stale-repos --root ~/code    # scan somewhere else
+#   stale-repos --json           # one JSON object per repo, every signal
+#
+# Per repo it reports: days since the last commit, missing or unreachable
+# `origin`, branches already merged into the default branch (safe to delete),
+# `.git` directory size, and empty repos with no commits.
+# Skips the same directories as repos.sh: node_modules, .cache, .npm, .Trash,
+# Trash, .local, .config. Sizes accept K/M/G/T suffixes (1024-based).
+# Remote checks are capped at 5s per unique URL and never prompt for auth.
+#
+# Read-only: never deletes branches, remotes, or repos. No --yes needed.
+# Exit codes: 0 ok, 2 usage error.
+#
+# Flags:
+#   -d, --days N        stale after N days without a commit (default: 60)
+#   -g, --max-git SIZE  flag .git dirs at least SIZE (default: 500M)
+#   -r, --root DIR      scan root (default: $HOME)
+#   -m, --maxdepth N    search depth (default: 5)
+#   -j, --json          emit a JSON array, one object per repo
+#   -h, --help          show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+DAYS=60
+MAX_GIT="500M"
+ROOT="$HOME"
+MAXDEPTH=5
+JSON=0
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+parse_size() {
+  local s="$1" mult=1
+  case "$s" in
+    *[kK]) mult=1024; s=${s%?} ;;
+    *[mM]) mult=$((1024 ** 2)); s=${s%?} ;;
+    *[gG]) mult=$((1024 ** 3)); s=${s%?} ;;
+    *[tT]) mult=$((1024 ** 4)); s=${s%?} ;;
+  esac
+  case "$s" in ''|*[!0-9]*) return 1 ;; esac
+  echo $((10#$s * mult))
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -d|--days)      need_val "$1" $#; DAYS="$2"; shift ;;
+    --days=*)       DAYS="${1#*=}" ;;
+    -g|--max-git)   need_val "$1" $#; MAX_GIT="$2"; shift ;;
+    --max-git=*)    MAX_GIT="${1#*=}" ;;
+    -r|--root)      need_val "$1" $#; ROOT="$2"; shift ;;
+    --root=*)       ROOT="${1#*=}" ;;
+    -m|--maxdepth)  need_val "$1" $#; MAXDEPTH="$2"; shift ;;
+    --maxdepth=*)   MAXDEPTH="${1#*=}" ;;
+    -j|--json)      JSON=1 ;;
+    --)             shift; break ;;
+    -*)             echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)              echo "Unexpected argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+case "$DAYS" in ''|*[!0-9]*) echo "--days must be a non-negative integer" >&2; exit 2 ;; esac
+case "$MAXDEPTH" in ''|*[!0-9]*) echo "--maxdepth must be a non-negative integer" >&2; exit 2 ;; esac
+MAX_GIT_BYTES=$(parse_size "$MAX_GIT") || { echo "--max-git: invalid size '$MAX_GIT' (use K/M/G/T)" >&2; exit 2; }
+[ "$ROOT" -d "$ROOT" ] 2>/dev/null || [ -d "$ROOT" ] || { echo "Not a directory: $ROOT" >&2; exit 2; }
+
+jesc() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/}
+  printf '%s' "$s"
+}
+
+GIT=(git -c core.quotePath=false --no-optional-locks)
+NOW=$(date +%s)
+declare -A REMOTE_OK=()
+
+check_remote() {
+  local url="$1"
+  if [ -n "${REMOTE_OK[$url]+x}" ]; then
+    return 0
+  fi
+  local rc
+  if have timeout; then
+    timeout 5 env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true \
+      GIT_SSH_COMMAND='ssh -oBatchMode=yes -oConnectTimeout=4' \
+      "${GIT[@]}" ls-remote "$url" HEAD >/dev/null 2>&1
+    rc=$?
+  else
+    env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true \
+      "${GIT[@]}" ls-remote "$url" HEAD >/dev/null 2>&1
+    rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then REMOTE_OK[$url]=1; else REMOTE_OK[$url]=0; fi
+}
+
+mapfile -t GITDIRS < <(
+  find "$ROOT" -maxdepth "$MAXDEPTH" \
+    \( -name node_modules -o -name .cache -o -name .npm -o -name .Trash -o -name Trash -o -name .local -o -name .config \) -prune -o \
+    -type d -name .git -prune -print 2>/dev/null | sort
+)
+
+total=0
+flagged=0
+stale_n=0
+deadremote_n=0
+merged_n=0
+fatgit_n=0
+nocommit_n=0
+
+[ "$JSON" -eq 1 ] && printf '[\n'
+
+for g in "${GITDIRS[@]}"; do
+  repo="$(dirname "$g")"
+  [ -d "$repo" ] || continue
+  total=$((total+1))
+
+  # --- commits / age ---
+  ct=$("${GIT[@]}" -C "$repo" log -1 --format=%ct 2>/dev/null) || ct=""
+  if [ -n "$ct" ] && [ "$ct" -gt 0 ] 2>/dev/null; then
+    has_commits=true
+    last_iso=$("${GIT[@]}" -C "$repo" log -1 --format=%cI 2>/dev/null)
+    days=$(( (NOW - ct) / 86400 ))
+    [ "$days" -lt 0 ] && days=0
+    stale=false
+    [ "$days" -gt "$DAYS" ] && stale=true
+  else
+    has_commits=false
+    last_iso=""
+    days=""
+    stale=true
+    nocommit_n=$((nocommit_n+1))
+  fi
+
+  # --- branch / default branch ---
+  branch=$("${GIT[@]}" -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null) || branch=""
+  [ -z "$branch" ] && branch="HEAD"
+
+  default_branch=""
+  ref=$("${GIT[@]}" -C "$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null) || ref=""
+  if [ -n "$ref" ]; then
+    default_branch="${ref#origin/}"
+  fi
+  if [ -z "$default_branch" ] && [ "$has_commits" = true ]; then
+    for b in main master; do
+      if "${GIT[@]}" -C "$repo" show-ref --verify --quiet "refs/heads/$b"; then
+        default_branch="$b"
+        break
+      fi
+    done
+    [ -z "$default_branch" ] && default_branch="$branch"
+  fi
+
+  MERGED=()
+  if [ "$has_commits" = true ] && [ -n "$default_branch" ]; then
+    while IFS= read -r b; do
+      [ -z "$b" ] && continue
+      [ "$b" = "$default_branch" ] && continue
+      [ "$b" = "HEAD" ] && continue
+      MERGED+=("$b")
+    done < <("${GIT[@]}" -C "$repo" branch --merged "$default_branch" --format='%(refname:short)' 2>/dev/null)
+  fi
+  if [ "${#MERGED[@]}" -gt 0 ]; then
+    merged_n=$((merged_n + ${#MERGED[@]}))
+  fi
+
+  # --- origin remote ---
+  origin=$("${GIT[@]}" -C "$repo" remote get-url origin 2>/dev/null) || origin=""
+  origin_ok="null"
+  if [ -n "$origin" ]; then
+    check_remote "$origin"
+    if [ "${REMOTE_OK[$origin]}" = 1 ]; then origin_ok=true; else origin_ok=false; fi
+  fi
+
+  # --- .git size ---
+  git_size=$(du -sb "$g" 2>/dev/null | awk '{print $1}')
+  if [ -z "$git_size" ]; then
+    git_size=$(( $(dir_size_kb "$g") * 1024 ))
+  fi
+
+  # --- flags ---
+  FLAGS=()
+  [ "$has_commits" = false ] && FLAGS+=(no-commits)
+  [ "$stale" = true ] && [ "$has_commits" = true ] && FLAGS+=(stale)
+  [ -z "$origin" ] && FLAGS+=(no-origin)
+  [ "$origin_ok" = false ] && FLAGS+=(dead-origin)
+  [ "${#MERGED[@]}" -gt 0 ] && FLAGS+=("merged:${#MERGED[@]}")
+  { [ "$git_size" -ge "$MAX_GIT_BYTES" ] 2>/dev/null; } && FLAGS+=(fat-git)
+
+  if [ "$has_commits" = true ] && [ "$stale" = true ]; then stale_n=$((stale_n+1)); fi
+  [ "$origin_ok" = false ] && deadremote_n=$((deadremote_n+1))
+  { [ "$git_size" -ge "$MAX_GIT_BYTES" ] 2>/dev/null; } && fatgit_n=$((fatgit_n+1))
+  if [ "${#FLAGS[@]}" -gt 0 ]; then flagged=$((flagged+1)); fi
+
+  if [ "$JSON" -eq 1 ]; then
+    [ "$total" -gt 1 ] && printf ',\n'
+    if [ "$has_commits" = true ]; then
+      last_json="\"$(jesc "$last_iso")\""
+      days_json="$days"
+    else
+      last_json="null"
+      days_json="null"
+    fi
+    if [ -n "$origin" ]; then origin_json="\"$(jesc "$origin")\""; else origin_json="null"; fi
+    if [ -n "$default_branch" ]; then db_json="\"$(jesc "$default_branch")\""; else db_json="null"; fi
+    merged_json=""
+    for b in "${MERGED[@]}"; do
+      [ -n "$merged_json" ] && merged_json+=","
+      merged_json+="\"$(jesc "$b")\""
+    done
+    flags_json=""
+    for f in "${FLAGS[@]}"; do
+      [ -n "$flags_json" ] && flags_json+=","
+      flags_json+="\"$(jesc "$f")\""
+    done
+    printf '{"path":"%s","branch":"%s","has_commits":%s,"last_commit":%s,"days_since_commit":%s,"origin":%s,"origin_ok":%s,"default_branch":%s,"merged_branches":[%s],"git_size_bytes":%s,"stale":%s,"flags":[%s]}' \
+      "$(jesc "$repo")" "$(jesc "$branch")" "$has_commits" "$last_json" "$days_json" \
+      "$origin_json" "$origin_ok" "$db_json" "$merged_json" "$git_size" "$stale" "$flags_json"
+  fi
+done
+
+if [ "$JSON" -eq 1 ]; then
+  printf '\n]\n'
+else
+  if [ "${DEVCTL_QUIET:-0}" -ne 1 ]; then
+    printf '%-34s %-40s %-11s %-9s %s\n' "FLAGS" "REPO" "LAST COMMIT" "GIT SIZE" "MERGED BRANCHES"
+    printf '%s\n' "$(printf '%.0s-' {1..120})"
+    idx=0
+    for g in "${GITDIRS[@]}"; do
+      repo="$(dirname "$g")"
+      [ -d "$repo" ] || continue
+      idx=$((idx+1))
+      # recompute cheap display fields only for flagged repos
+      ct=$("${GIT[@]}" -C "$repo" log -1 --format=%ct 2>/dev/null) || ct=""
+      if [ -n "$ct" ] && [ "$ct" -gt 0 ] 2>/dev/null; then
+        days=$(( (NOW - ct) / 86400 ))
+        [ "$days" -lt 0 ] && days=0
+        has=true
+        last_disp="${days}d ago"
+      else
+        has=false
+        last_disp="(no commits)"
+      fi
+      origin=$("${GIT[@]}" -C "$repo" remote get-url origin 2>/dev/null) || origin=""
+      origin_ok="null"
+      if [ -n "$origin" ]; then
+        check_remote "$origin"
+        if [ "${REMOTE_OK[$origin]}" = 1 ]; then origin_ok=true; else origin_ok=false; fi
+      fi
+      branch=$("${GIT[@]}" -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null) || branch="HEAD"
+      [ -z "$branch" ] && branch="HEAD"
+      default_branch=""
+      ref=$("${GIT[@]}" -C "$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null) || ref=""
+      [ -n "$ref" ] && default_branch="${ref#origin/}"
+      if [ -z "$default_branch" ] && [ "$has" = true ]; then
+        for b in main master; do
+          if "${GIT[@]}" -C "$repo" show-ref --verify --quiet "refs/heads/$b"; then default_branch="$b"; break; fi
+        done
+        [ -z "$default_branch" ] && default_branch="$branch"
+      fi
+      MERGED=()
+      if [ "$has" = true ] && [ -n "$default_branch" ]; then
+        while IFS= read -r b; do
+          [ -z "$b" ] && continue
+          [ "$b" = "$default_branch" ] && continue
+          [ "$b" = "HEAD" ] && continue
+          MERGED+=("$b")
+        done < <("${GIT[@]}" -C "$repo" branch --merged "$default_branch" --format='%(refname:short)' 2>/dev/null)
+      fi
+      git_size=$(du -sb "$g" 2>/dev/null | awk '{print $1}')
+      [ -z "$git_size" ] && git_size=$(( $(dir_size_kb "$g") * 1024 ))
+      stale=false
+      [ "$has" = true ] && { [ "$days" -gt "$DAYS" ] && stale=true; }
+      [ "$has" = false ] && stale=true
+      FLAGS=()
+      [ "$has" = false ] && FLAGS+=(no-commits)
+      [ "$stale" = true ] && [ "$has" = true ] && FLAGS+=(stale)
+      [ -z "$origin" ] && FLAGS+=(no-origin)
+      [ "$origin_ok" = false ] && FLAGS+=(dead-origin)
+      [ "${#MERGED[@]}" -gt 0 ] && FLAGS+=("merged:${#MERGED[@]}")
+      { [ "$git_size" -ge "$MAX_GIT_BYTES" ] 2>/dev/null; } && FLAGS+=(fat-git)
+      [ "${#FLAGS[@]}" -eq 0 ] && continue
+
+      flags_str=$(IFS=,; echo "${FLAGS[*]}")
+      disp="${repo/#$HOME/~}"
+      [ ${#disp} -gt 40 ] && disp="…${disp: -39}"
+      merged_str=$(IFS=,; echo "${MERGED[*]}")
+      [ -z "$merged_str" ] && merged_str="-"
+      [ ${#merged_str} -gt 28 ] && merged_str="${merged_str:0:27}…"
+      printf '%-34s %-40s %-11s %-9s %s\n' \
+        "$flags_str" "$disp" "$last_disp" "$(humanize "${git_size:-0}")" "$merged_str"
+    done
+    [ "$idx" -eq 0 ] && echo "(no git repos found under $ROOT)"
+    echo
+    printf '%d repos scanned · %d flagged · %d stale · %d no-commits · %d dead-or-no-remote · %d merged branches · %d fat .git\n' \
+      "$total" "$flagged" "$stale_n" "$nocommit_n" "$deadremote_n" "$merged_n" "$fatgit_n"
+  fi
+fi
+
+devctl_log "scanned $total repos under $ROOT (days=$DAYS max-git=$MAX_GIT); $flagged flagged"
+exit 0

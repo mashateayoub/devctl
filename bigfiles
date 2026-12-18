@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# bigfiles — find the largest files without walking trees reclaim.sh owns.
+#
+# Usage:
+#   bigfiles                    # files >= 100M under $HOME, largest first
+#   bigfiles --min 500M         # only files at least 500M
+#   bigfiles --older-than 90d   # untouched for at least 90 days
+#   bigfiles --newer-than 7d    # changed in the last 7 days
+#   bigfiles --exclude '*.iso'  # extra exclude pattern (repeatable)
+#   bigfiles --top 20 --json    # machine-readable, top 20
+#
+# Sizes accept K/M/G/T suffixes (1024-based). Ages accept d/w/m/y suffixes
+# (m = 30 days, y = 365 days).
+# Default excludes: node_modules, .git, .cache, Trash (names matched by find,
+# both files and directories). Sparse files whose allocated blocks are under
+# 10% of their apparent size are skipped — they do not consume that disk.
+#
+# Read-only: lists candidates and a total; never deletes anything, no --yes.
+# Exit codes: 0 ok, 2 usage error.
+#
+# Flags:
+#   -m, --min SIZE        minimum apparent size (default: 100M)
+#   -o, --older-than AGE  only files older than AGE (d/w/m/y)
+#   -n, --newer-than AGE  only files newer than AGE (d/w/m/y)
+#   -x, --exclude PATTERN exclude name pattern, repeatable
+#   -t, --top N           show at most N files, 0 for all (default: 20)
+#   -r, --root DIR        scan root (default: $HOME)
+#   -j, --json            emit a JSON array of {path,size_bytes,mtime}
+#   -h, --help            show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+MIN_SIZE="100M"
+OLDER=""
+NEWER=""
+TOP=20
+ROOT="$HOME"
+JSON=0
+EXCLUDES=(node_modules .git .cache Trash)
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+parse_size() {
+  local s="$1" mult=1
+  case "$s" in
+    *[kK]) mult=1024; s=${s%?} ;;
+    *[mM]) mult=$((1024 ** 2)); s=${s%?} ;;
+    *[gG]) mult=$((1024 ** 3)); s=${s%?} ;;
+    *[tT]) mult=$((1024 ** 4)); s=${s%?} ;;
+  esac
+  case "$s" in ''|*[!0-9]*) return 1 ;; esac
+  echo $((10#$s * mult))
+}
+
+parse_age() {
+  local s="$1" mult
+  case "$s" in
+    *d) mult=86400; s=${s%?} ;;
+    *w) mult=604800; s=${s%?} ;;
+    *m) mult=2592000; s=${s%?} ;;
+    *y) mult=31536000; s=${s%?} ;;
+    *) return 1 ;;
+  esac
+  case "$s" in ''|*[!0-9]*) return 1 ;; esac
+  echo $((10#$s * mult))
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -m|--min)        need_val "$1" $#; MIN_SIZE="$2"; shift ;;
+    --min=*)         MIN_SIZE="${1#*=}" ;;
+    -o|--older-than) need_val "$1" $#; OLDER="$2"; shift ;;
+    --older-than=*)  OLDER="${1#*=}" ;;
+    -n|--newer-than) need_val "$1" $#; NEWER="$2"; shift ;;
+    --newer-than=*)  NEWER="${1#*=}" ;;
+    -x|--exclude)    need_val "$1" $#; EXCLUDES+=("$2"); shift ;;
+    --exclude=*)     EXCLUDES+=("${1#*=}") ;;
+    -t|--top)        need_val "$1" $#; TOP="$2"; shift ;;
+    --top=*)         TOP="${1#*=}" ;;
+    -r|--root)       need_val "$1" $#; ROOT="$2"; shift ;;
+    --root=*)        ROOT="${1#*=}" ;;
+    -j|--json)       JSON=1 ;;
+    --)              shift; break ;;
+    -*)              echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)               echo "Unexpected argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+MIN_BYTES=$(parse_size "$MIN_SIZE") || { echo "--min: invalid size '$MIN_SIZE' (use K/M/G/T)" >&2; exit 2; }
+[ "$MIN_BYTES" -gt 0 ] || { echo "--min must be greater than zero" >&2; exit 2; }
+case "$TOP" in ''|*[!0-9]*) echo "--top must be a non-negative integer" >&2; exit 2 ;; esac
+OLDER_SEC=0
+NEWER_SEC=0
+if [ -n "$OLDER" ]; then
+  OLDER_SEC=$(parse_age "$OLDER") || { echo "--older-than: invalid age '$OLDER' (use d/w/m/y)" >&2; exit 2; }
+fi
+if [ -n "$NEWER" ]; then
+  NEWER_SEC=$(parse_age "$NEWER") || { echo "--newer-than: invalid age '$NEWER' (use d/w/m/y)" >&2; exit 2; }
+fi
+[ -d "$ROOT" ] || { echo "Not a directory: $ROOT" >&2; exit 2; }
+
+jesc() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/}
+  printf '%s' "$s"
+}
+
+# Build find prune expression for all excludes.
+EXPR=()
+for pat in "${EXCLUDES[@]}"; do
+  [ "${#EXPR[@]}" -gt 0 ] && EXPR+=( -o )
+  EXPR+=( -name "$pat" )
+done
+FIND=(find "$ROOT" \( "${EXPR[@]}" \) -prune -o -type f -size "+$((MIN_BYTES - 1))c" -print0)
+
+NOW=$(date +%s)
+COUNT=0
+TOTAL=0
+LINES=()
+
+while IFS= read -r -d '' f; do
+  info=$(stat -c '%s %Y %b %B' -- "$f" 2>/dev/null) || continue
+  read -r sz mt blocks bsize <<<"$info"
+  [ "$sz" -ge "$MIN_BYTES" ] || continue
+
+  if [ "$OLDER_SEC" -gt 0 ] && [ "$mt" -gt $((NOW - OLDER_SEC)) ]; then
+    continue
+  fi
+  if [ "$NEWER_SEC" -gt 0 ] && [ "$mt" -lt $((NOW - NEWER_SEC)) ]; then
+    continue
+  fi
+
+  # Skip sparse files — apparent size is not disk usage.
+  alloc=$((blocks * bsize))
+  if [ "$sz" -gt 0 ] && [ $((alloc * 10)) -lt "$sz" ]; then
+    continue
+  fi
+
+  COUNT=$((COUNT + 1))
+  TOTAL=$((TOTAL + sz))
+  LINES+=("$sz"$'\t'"$mt"$'\t'"$f")
+done < <("${FIND[@]}" 2>/dev/null)
+
+devctl_log "bigfiles scan root=$ROOT min=$MIN_SIZE matches=$COUNT"
+
+if [ "$COUNT" -eq 0 ]; then
+  if [ "$JSON" -eq 1 ]; then
+    printf '[]\n'
+  else
+    printf 'No files ≥ %s found under %s.\n' "$MIN_SIZE" "$ROOT"
+  fi
+  exit 0
+fi
+
+SORTED=()
+while IFS= read -r -d '' rec; do
+  SORTED+=("$rec")
+done < <(printf '%s\0' "${LINES[@]}" | sort -z -t $'\t' -k1,1nr)
+
+SHOWN=0
+if [ "$JSON" -eq 1 ]; then
+  printf '['
+  first=1
+  for rec in "${SORTED[@]}"; do
+    if [ "$TOP" -gt 0 ] && [ "$SHOWN" -ge "$TOP" ]; then break; fi
+    IFS=$'\t' read -r sz mt f <<<"$rec"
+    [ "$first" -eq 1 ] || printf ','
+    first=0
+    printf '{"path":"%s","size_bytes":%s,"mtime":%s}' "$(jesc "$f")" "$sz" "$mt"
+    SHOWN=$((SHOWN + 1))
+  done
+  printf ']\n'
+else
+  printf '%-10s %-10s %-6s %s\n' "SIZE" "MODIFIED" "AGE" "PATH"
+  printf '%s\n' "$(printf '%.0s-' {1..78})"
+  for rec in "${SORTED[@]}"; do
+    if [ "$TOP" -gt 0 ] && [ "$SHOWN" -ge "$TOP" ]; then break; fi
+    IFS=$'\t' read -r sz mt f <<<"$rec"
+    age_d=$(( (NOW - mt) / 86400 ))
+    [ "$age_d" -lt 0 ] && age_d=0
+    mdate=$(date -d "@$mt" +%Y-%m-%d 2>/dev/null || echo "?")
+    printf '%-10s %-10s %-6s %s\n' "$(humanize "$sz")" "$mdate" "${age_d}d" "$f"
+    SHOWN=$((SHOWN + 1))
+  done
+  printf '\n'
+  if [ "$TOP" -gt 0 ] && [ "$SHOWN" -lt "$COUNT" ]; then
+    printf 'Showing %d of %d files ≥ %s · %s total matched\n' "$SHOWN" "$COUNT" "$MIN_SIZE" "$(humanize "$TOTAL")"
+  else
+    printf '%d files ≥ %s · %s total\n' "$COUNT" "$MIN_SIZE" "$(humanize "$TOTAL")"
+  fi
+fi
+exit 0

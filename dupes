@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# dupes — find duplicate files by size, then partial hash, then full hash.
+#
+# Usage:
+#   dupes                    # duplicate files >= 1M under $HOME
+#   dupes --min-size 10M     # only consider files >= 10M
+#   dupes --top 10           # show the 10 groups wasting the most space
+#   dupes --json             # machine-readable groups + summary
+#
+# Matching is a size-first funnel: files are bucketed by exact size, then
+# compared by a 4 KiB partial SHA-256, then by a full SHA-256. Files of the
+# same size with different content are never grouped.
+#
+# Default excludes: node_modules, .git, .cache, Trash (directories are pruned,
+# never descended into). Symlinks are ignored. Read-only: reports duplicates
+# and wasted bytes; contains no deletion path.
+# Exit codes: 0 ok, 2 usage error.
+#
+# Flags:
+#   -m, --min-size SIZE   minimum file size (default: 1M)
+#   -t, --top N           show at most N groups, 0 for all (default: 20)
+#   -r, --root DIR        scan root (default: $HOME)
+#   -j, --json            emit JSON object with groups and summary
+#   -h, --help            show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+MIN_SIZE="1M"
+TOP=20
+ROOT="$HOME"
+JSON=0
+EXCLUDES=(node_modules .git .cache Trash)
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+parse_size() {
+  local s="$1" mult=1
+  case "$s" in
+    *[kK]) mult=1024; s=${s%?} ;;
+    *[mM]) mult=$((1024 ** 2)); s=${s%?} ;;
+    *[gG]) mult=$((1024 ** 3)); s=${s%?} ;;
+    *[tT]) mult=$((1024 ** 4)); s=${s%?} ;;
+  esac
+  case "$s" in ''|*[!0-9]*) return 1 ;; esac
+  echo $((10#$s * mult))
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -m|--min-size)   need_val "$1" $#; MIN_SIZE="$2"; shift ;;
+    --min-size=*)    MIN_SIZE="${1#*=}" ;;
+    -t|--top)        need_val "$1" $#; TOP="$2"; shift ;;
+    --top=*)         TOP="${1#*=}" ;;
+    -r|--root)       need_val "$1" $#; ROOT="$2"; shift ;;
+    --root=*)        ROOT="${1#*=}" ;;
+    -j|--json)       JSON=1 ;;
+    --)              shift; break ;;
+    -*)              echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)               echo "Unexpected argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+MIN_BYTES=$(parse_size "$MIN_SIZE") || { echo "--min-size: invalid size '$MIN_SIZE' (use K/M/G/T)" >&2; exit 2; }
+[ "$MIN_BYTES" -gt 0 ] || { echo "--min-size must be greater than zero" >&2; exit 2; }
+case "$TOP" in ''|*[!0-9]*) echo "--top must be a non-negative integer" >&2; exit 2 ;; esac
+[ -d "$ROOT" ] || { echo "Not a directory: $ROOT" >&2; exit 2; }
+
+jesc() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  printf '%s' "$s"
+}
+
+# Build find prune expression for all excludes.
+EXPR=()
+for pat in "${EXCLUDES[@]}"; do
+  [ "${#EXPR[@]}" -gt 0 ] && EXPR+=( -o )
+  EXPR+=( -name "$pat" )
+done
+FIND=(find "$ROOT" \( "${EXPR[@]}" \) -prune -o -type f -size "+$((MIN_BYTES - 1))c" -print0)
+
+# Stage 1 — collect files and bucket them by exact size.
+declare -A SIZE_COUNT=()
+FILES=()
+SIZES=()
+while IFS= read -r -d '' f; do
+  sz=$(stat -c '%s' -- "$f" 2>/dev/null) || continue
+  [ "$sz" -ge "$MIN_BYTES" ] || continue
+  FILES+=("$f")
+  SIZES+=("$sz")
+  SIZE_COUNT[$sz]=$(( ${SIZE_COUNT[$sz]:-0} + 1 ))
+done < <("${FIND[@]}" 2>/dev/null)
+
+# Stage 2 — partial hash (first 4 KiB) only for files in shared size buckets.
+declare -A P_COUNT=()
+CPATH=()
+CKEY=()
+CSIZE=()
+for i in "${!FILES[@]}"; do
+  sz="${SIZES[$i]}"
+  [ "${SIZE_COUNT[$sz]}" -ge 2 ] || continue
+  f="${FILES[$i]}"
+  ph=$(head -c 4096 -- "$f" 2>/dev/null | sha256sum 2>/dev/null) || continue
+  ph="${ph%% *}"
+  [ -n "$ph" ] || continue
+  key="$sz"$'\t'"$ph"
+  CPATH+=("$f")
+  CKEY+=("$key")
+  CSIZE+=("$sz")
+  P_COUNT[$key]=$(( ${P_COUNT[$key]:-0} + 1 ))
+done
+
+# Stage 3 — full SHA-256 for candidates that still share size + partial hash.
+declare -A G_COUNT=() G_SIZE=() G_FH=() G_PATHS=()
+for i in "${!CPATH[@]}"; do
+  key="${CKEY[$i]}"
+  [ "${P_COUNT[$key]}" -ge 2 ] || continue
+  f="${CPATH[$i]}"
+  fh=$(sha256sum -- "$f" 2>/dev/null) || continue
+  fh="${fh%% *}"
+  [ -n "$fh" ] || continue
+  gkey="$key"$'\t'"$fh"
+  sz="${CSIZE[$i]}"
+  G_COUNT[$gkey]=$(( ${G_COUNT[$gkey]:-0} + 1 ))
+  if [ -z "${G_PATHS[$gkey]+x}" ]; then
+    G_PATHS[$gkey]="$f"
+  else
+    G_PATHS[$gkey]="${G_PATHS[$gkey]}"$'\n'"$f"
+  fi
+  G_SIZE[$gkey]="$sz"
+  G_FH[$gkey]="$fh"
+done
+
+TOTAL_GROUPS=0
+TOTAL_DUPS=0
+TOTAL_WASTED=0
+ORDER=()
+
+for key in "${!G_COUNT[@]}"; do
+  c=${G_COUNT[$key]}
+  [ "$c" -ge 2 ] || continue
+  sz=${G_SIZE[$key]}
+  wasted=$(( (c - 1) * sz ))
+  TOTAL_GROUPS=$((TOTAL_GROUPS + 1))
+  TOTAL_DUPS=$((TOTAL_DUPS + c - 1))
+  TOTAL_WASTED=$((TOTAL_WASTED + wasted))
+  ORDER+=("$(printf '%s\t%s' "$wasted" "$key")")
+done
+
+mapfile -t SORTED < <(printf '%s\n' "${ORDER[@]}" | sort -t $'\t' -k1,1nr)
+
+devctl_log "dupes scan root=$ROOT min=$MIN_SIZE groups=$TOTAL_GROUPS dup_files=$TOTAL_DUPS wasted=$TOTAL_WASTED"
+
+if [ "$TOTAL_GROUPS" -eq 0 ]; then
+  if [ "$JSON" -eq 1 ]; then
+    printf '{"groups":[],"summary":{"groups":0,"duplicate_files":0,"wasted_bytes":0}}\n'
+  else
+    printf 'No duplicate files ≥ %s under %s.\n' "$MIN_SIZE" "$ROOT"
+  fi
+  exit 0
+fi
+
+if [ "$JSON" -eq 1 ]; then
+  printf '{"groups":['
+  first=1
+  shown=0
+  for rec in "${SORTED[@]}"; do
+    if [ "$TOP" -gt 0 ] && [ "$shown" -ge "$TOP" ]; then break; fi
+    wasted="${rec%%$'\t'*}"
+    key="${rec#*$'\t'}"
+    sz="${G_SIZE[$key]}"
+    fh="${G_FH[$key]}"
+    c="${G_COUNT[$key]}"
+    [ "$first" -eq 1 ] || printf ','
+    first=0
+    printf '{"size":%s,"size_human":"%s","wasted_bytes":%s,"wasted_human":"%s","duplicate_files":%s,"sha256":"%s","paths":[' \
+      "$sz" "$(humanize "$sz")" "$wasted" "$(humanize "$wasted")" "$((c - 1))" "$fh"
+    pfirst=1
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      [ "$pfirst" -eq 1 ] || printf ','
+      pfirst=0
+      printf '"%s"' "$(jesc "$p")"
+    done <<<"${G_PATHS[$key]}"
+    printf ']}'
+    shown=$((shown + 1))
+  done
+  printf '],"summary":{"groups":%s,"duplicate_files":%s,"wasted_bytes":%s}}\n' \
+    "$TOTAL_GROUPS" "$TOTAL_DUPS" "$TOTAL_WASTED"
+else
+  printf '%-10s %-8s %-12s %s\n' "SIZE" "COPIES" "WASTED" "SHA256"
+  printf '%s\n' "$(printf '%.0s-' {1..72})"
+  shown=0
+  for rec in "${SORTED[@]}"; do
+    if [ "$TOP" -gt 0 ] && [ "$shown" -ge "$TOP" ]; then break; fi
+    wasted="${rec%%$'\t'*}"
+    key="${rec#*$'\t'}"
+    sz="${G_SIZE[$key]}"
+    fh="${G_FH[$key]}"
+    c="${G_COUNT[$key]}"
+    printf '%-10s %-8s %-12s %s\n' "$(humanize "$sz")" "$c" "$(humanize "$wasted")" "${fh:0:16}"
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      printf '    %s\n' "$p"
+    done <<<"${G_PATHS[$key]}"
+    printf '\n'
+    shown=$((shown + 1))
+  done
+  printf '%d groups, %d duplicate files, %s wasted\n' \
+    "$TOTAL_GROUPS" "$TOTAL_DUPS" "$(humanize "$TOTAL_WASTED")"
+  if [ "$TOP" -gt 0 ] && [ "$shown" -lt "$TOTAL_GROUPS" ]; then
+    printf 'Showing %d of %d groups (--top 0 for all)\n' "$shown" "$TOTAL_GROUPS"
+  fi
+fi
+exit 0
