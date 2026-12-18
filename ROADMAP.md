@@ -41,13 +41,13 @@ Every new tool keeps the same contract: read-only by default, `--yes` to act, no
 
 ### v0.5 — Daily driver
 
-- [ ] `waitfor` — block until a port, host, or URL is ready, with timeout and backoff. → [#10](https://github.com/mashateayoub/devctl/issues/10)
+- [x] `waitfor` — block until a port, host, or URL is ready, with timeout and backoff. → [#10](https://github.com/mashateayoub/devctl/issues/10)
   → Verify: `./waitfor --port 5432 --timeout 5` returns immediately when open and 1 when closed.
-- [ ] `envdiff` — compare `.env` with `.env.example`: missing, extra, and empty keys. → [#11](https://github.com/mashateayoub/devctl/issues/11)
+- [x] `envdiff` — compare `.env` with `.env.example`: missing, extra, and empty keys. → [#11](https://github.com/mashateayoub/devctl/issues/11)
   → Verify: a seeded pair reports exactly the missing key; `--strict` exits 1 on drift.
-- [ ] `project` — fuzzy jump list of repositories; prints a path for `eval`. → [#12](https://github.com/mashateayoub/devctl/issues/12)
+- [x] `project` — fuzzy jump list of repositories; prints a path for `eval`. → [#12](https://github.com/mashateayoub/devctl/issues/12)
   → Verify: `eval "$(./project --print ~/bin)"` changes directory; the menu lists repos.
-- [ ] `devlog` — query the shared log: tail, filter by tool or day, summarize actions. → [#13](https://github.com/mashateayoub/devctl/issues/13)
+- [x] `devlog` — query the shared log: tail, filter by tool or day, summarize actions. → [#13](https://github.com/mashateayoub/devctl/issues/13)
   → Verify: `./devlog --since 1d --tool docker` filters; `./devlog --summary` counts by tool.
 
 ### v1.0 — Ship it

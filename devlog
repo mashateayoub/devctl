@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# devlog — read the devctl activity log (~/.local/state/devctl.log).
+#
+# Usage:
+#   devlog                        # last 20 entries
+#   devlog -n 50                  # last 50 entries
+#   devlog --tool docker          # only entries whose tool name contains "docker"
+#   devlog --since 1d             # entries from the last day (also 30m, 12h, 7d)
+#   devlog --since 2026-01-01     # entries since a date or timestamp
+#   devlog --summary              # per-tool table: runs, last run, bytes reclaimed
+#   devlog --tool docker --summary
+#   devlog --follow               # tail -F style; Ctrl-C exits cleanly
+#   devlog --path                 # print the log file location
+#
+# Filters combine: --tool and --since narrow the entries before -n or --summary.
+# Reclaimed bytes are summed from `freed=<N>K` fields logged by docker-janitor
+# and reclaim; other tools show "-" where no reclaim figure is logged.
+# Honors DEVCTL_LOG (default: ~/.local/state/devctl.log).
+#
+# Read-only: never writes to or truncates the log, no --yes.
+# Exit codes: 0 ok, 2 usage error.
+#
+# Flags:
+#   -n, --lines N     entries to show (default: 20)
+#   -t, --tool NAME   filter by tool name (substring, case-insensitive)
+#   -s, --since WHEN  relative (30m/12h/7d) or absolute date/timestamp
+#       --summary     aggregate table instead of raw entries
+#   -f, --follow      follow the log like tail -F (implies raw output)
+#       --path        print the resolved log path and exit
+#   -q, --quiet       accepted for consistency (no effect on output)
+#   -h, --help        show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+LOG="$DEVCTL_LOG"
+LINES=20
+TOOL=""
+SINCE=""
+SUMMARY=0
+FOLLOW=0
+SHOW_PATH=0
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -n|--lines)     need_val "$1" $#; LINES="$2"; shift ;;
+    --lines=*)      LINES="${1#*=}" ;;
+    -t|--tool)      need_val "$1" $#; TOOL="$2"; shift ;;
+    --tool=*)       TOOL="${1#*=}" ;;
+    -s|--since)     need_val "$1" $#; SINCE="$2"; shift ;;
+    --since=*)      SINCE="${1#*=}" ;;
+    --summary)      SUMMARY=1 ;;
+    -f|--follow)    FOLLOW=1 ;;
+    --path)         SHOW_PATH=1 ;;
+    --)             shift; [ $# -eq 0 ] || { echo "Unexpected argument: $1" >&2; exit 2; }; break ;;
+    -*)             echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)              echo "Unexpected argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+case "$LINES" in
+  ''|*[!0-9]*) echo "--lines must be a positive integer" >&2; exit 2 ;;
+esac
+[ "$LINES" -gt 0 ] || { echo "--lines must be a positive integer" >&2; exit 2; }
+
+if [ "$SHOW_PATH" -eq 1 ]; then
+  printf '%s\n' "$LOG"
+  exit 0
+fi
+
+CUTOFF=""
+if [ -n "$SINCE" ]; then
+  if [[ "$SINCE" =~ ^([0-9]+)([smhd])$ ]]; then
+    n="${BASH_REMATCH[1]}"
+    case "${BASH_REMATCH[2]}" in
+      s) unit=seconds ;;
+      m) unit=minutes ;;
+      h) unit=hours ;;
+      d) unit=days ;;
+    esac
+    CUTOFF=$(date -d "$n $unit ago" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) || CUTOFF=""
+  else
+    CUTOFF=$(date -d "$SINCE" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) || CUTOFF=""
+  fi
+  if [ -z "$CUTOFF" ]; then
+    echo "Invalid --since value: '$SINCE' (try 30m, 12h, 7d, or 2026-01-01)" >&2
+    exit 2
+  fi
+fi
+
+if [ ! -f "$LOG" ]; then
+  if [ "$FOLLOW" -eq 1 ]; then
+    trap 'kill "$TPID" 2>/dev/null; exit 0' INT TERM
+    tail -n "$LINES" -F "$LOG" 2>/dev/null &
+    TPID=$!
+    wait "$TPID"
+    exit 0
+  fi
+  echo "No log yet: $LOG" >&2
+  exit 0
+fi
+
+# ---------- follow mode -----------------------------------------------------
+if [ "$FOLLOW" -eq 1 ]; then
+  trap 'kill "$TPID" 2>/dev/null; exit 0' INT TERM
+  tail -n "$LINES" -F "$LOG" 2>/dev/null &
+  TPID=$!
+  wait "$TPID"
+  exit 0
+fi
+
+# ---------- collect matching entries ----------------------------------------
+TOOL_LC="${TOOL,,}"
+MATCHES=()
+
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -z "$line" ] && continue
+  [[ "$line" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2})\ +([^[:space:]]+)\ + ]] || continue
+  ts="${BASH_REMATCH[1]}"
+  tool_field="${BASH_REMATCH[2]}"
+  if [ -n "$CUTOFF" ] && [[ "$ts" < "$CUTOFF" ]]; then continue; fi
+  if [ -n "$TOOL_LC" ]; then
+    case "${tool_field,,}" in
+      *"$TOOL_LC"*) ;;
+      *) continue ;;
+    esac
+  fi
+  MATCHES+=("$line")
+done <"$LOG"
+
+# ---------- summary mode ----------------------------------------------------
+if [ "$SUMMARY" -eq 1 ]; then
+  if [ "${#MATCHES[@]}" -eq 0 ]; then
+    echo "No matching entries in $LOG"
+    exit 0
+  fi
+  declare -A COUNT=() LAST=() FREED=()
+  for line in "${MATCHES[@]}"; do
+    [[ "$line" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ +([^[:space:]]+)\ + ]] || continue
+    tool_field="${BASH_REMATCH[1]}"
+    COUNT[$tool_field]=$(( ${COUNT[$tool_field]:-0} + 1 ))
+    LAST[$tool_field]="${line:0:19}"
+    if [[ "$line" =~ freed=([0-9]+)K ]]; then
+      FREED[$tool_field]=$(( ${FREED[$tool_field]:-0} + BASH_REMATCH[1] * 1024 ))
+    fi
+  done
+  printf '%-22s %6s  %-19s  %s\n' "TOOL" "RUNS" "LAST RUN" "RECLAIMED"
+  printf '%-22s %6s  %-19s  %s\n' "----------------------" "------" "-------------------" "---------"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ -n "${FREED[$name]:-}" ]; then
+      reclaimed="$(humanize "${FREED[$name]}")"
+    else
+      reclaimed="-"
+    fi
+    printf '%-22s %6d  %-19s  %s\n' "$name" "${COUNT[$name]}" "${LAST[$name]}" "$reclaimed"
+  done < <(printf '%s\n' "${!COUNT[@]}" | sort)
+  exit 0
+fi
+
+# ---------- raw entries -----------------------------------------------------
+total="${#MATCHES[@]}"
+if [ "$total" -eq 0 ]; then
+  exit 0
+fi
+start=$(( total - LINES ))
+[ "$start" -lt 0 ] && start=0
+for (( i = start; i < total; i++ )); do
+  printf '%s\n' "${MATCHES[$i]}"
+done
+exit 0

@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# envdiff — compare .env with .env.example and report drift, keys only.
+#
+# Usage:
+#   envdiff                       # .env vs .env.example, current directory
+#   envdiff --base .env.local     # compare a different pair
+#   envdiff -b .env.staging -t .env.example
+#   envdiff --check-urls          # flag URL-ish values that are neither a URL nor a path
+#   envdiff --check-ports         # flag *PORT* values outside 1..65535
+#   envdiff --strict; echo $?     # exit 1 when anything drifted
+#
+# What it reports — key names only, never values:
+#   missing   keys set in the base file that the target does not document
+#   extra     keys the target documents that the base file never sets
+#   empty     keys set to an empty value in the base file
+#   shape     opt-in: a value that cannot be a URL or a path, or a bad port
+#
+# Comments and blank lines are ignored, a leading "export " is stripped,
+# and surrounding quotes are dropped before a value is judged.
+#
+# A missing target file counts as drift — nothing is documented. A missing
+# base file is an error, because there is nothing to compare against.
+#
+# Exit codes: 0 report only (default), 1 drift with --strict, 2 usage error.
+#
+# Flags:
+#   -b, --base FILE    real environment file (default: .env)
+#   -t, --target FILE  documented template (default: .env.example)
+#   -u, --check-urls   validate URL-ish values (*URL, *URI, *ENDPOINT)
+#   -p, --check-ports  validate port-ish values (*PORT, *PORTS)
+#   -s, --strict       exit 1 when anything drifted
+#   -h, --help         show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+BASE=".env"
+TARGET=".env.example"
+STRICT=0
+CHECK_URLS=0
+CHECK_PORTS=0
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -b|--base)        need_val "$1" $#; BASE="$2"; shift ;;
+    --base=*)         BASE="${1#*=}" ;;
+    -t|--target)      need_val "$1" $#; TARGET="$2"; shift ;;
+    --target=*)       TARGET="${1#*=}" ;;
+    -u|--check-urls)  CHECK_URLS=1 ;;
+    -p|--check-ports) CHECK_PORTS=1 ;;
+    -s|--strict)      STRICT=1 ;;
+    -*) echo "Unknown flag: $1" >&2; exit 2 ;;
+    *)  echo "Unexpected argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+[ -f "$BASE" ] || { echo "envdiff: no such file: $BASE (pass --base FILE)" >&2; exit 2; }
+[ -r "$BASE" ] || { echo "envdiff: cannot read: $BASE" >&2; exit 2; }
+
+declare -A BASE_VAL=() TARGET_VAL=()
+BASE_ORDER=() TARGET_ORDER=()
+
+# load_env <file> <value-map-name> <order-array-name>
+# Fills the map (last value wins) and the order list (first sighting wins).
+load_env() {
+  local file="$1" vname="$2" oname="$3" line key val
+  local -n vals="$vname"
+  local -n order="$oname"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in
+      export[[:space:]]*) line="${line#export}"
+                          line="${line#"${line%%[![:space:]]*}"}" ;;
+    esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="${line%%=*}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    [ -n "${vals[$key]+set}" ] || order+=("$key")
+    vals["$key"]="$val"
+  done <"$file"
+}
+
+load_env "$BASE" BASE_VAL BASE_ORDER
+
+TARGET_MISSING=0
+if [ -f "$TARGET" ]; then
+  load_env "$TARGET" TARGET_VAL TARGET_ORDER
+else
+  TARGET_MISSING=1
+fi
+
+MISSING=()
+EXTRA=()
+EMPTY=()
+SHAPE=()
+
+for key in "${BASE_ORDER[@]}"; do
+  [ -n "${TARGET_VAL[$key]+set}" ] || MISSING+=("$key")
+  [ -n "${BASE_VAL[$key]}" ] || EMPTY+=("$key")
+done
+
+for key in "${TARGET_ORDER[@]}"; do
+  [ -n "${BASE_VAL[$key]+set}" ] || EXTRA+=("$key")
+done
+
+URL_RE='^[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]/?#]+'
+
+url_ish() {
+  case "${1^^}" in
+    *URL|*URI|*ENDPOINT|*WEBHOOK_URL) return 0 ;;
+  esac
+  return 1
+}
+
+port_ish() {
+  local up="${1^^}"
+  [[ "$up" =~ (^|_)PORTS?(_|$) ]] || return 1
+  # SUPPORT_EMAIL and EXPORT_PATH contain "port" but never start a segment.
+  return 0
+}
+
+for key in "${BASE_ORDER[@]}"; do
+  val="${BASE_VAL[$key]}"
+  [ -n "$val" ] || continue
+  if [ "$CHECK_URLS" -eq 1 ] && url_ish "$key"; then
+    case "$val" in
+      /*) : ;;                                     # relative path, fine
+      *)  if ! [[ "$val" =~ $URL_RE ]]; then
+            SHAPE+=("$key|not a URL or a path")
+          fi ;;
+    esac
+  fi
+  if [ "$CHECK_PORTS" -eq 1 ] && port_ish "$key"; then
+    if ! [[ "$val" =~ ^[0-9]+$ ]] || [ "$((10#$val))" -lt 1 ] || [ "$((10#$val))" -gt 65535 ]; then
+      SHAPE+=("$key|not a port (1..65535)")
+    fi
+  fi
+done
+
+drift=$(( ${#MISSING[@]} + ${#EXTRA[@]} + ${#EMPTY[@]} + ${#SHAPE[@]} + TARGET_MISSING ))
+
+if [ "${DEVCTL_QUIET:-0}" -ne 1 ]; then
+  printf '\033[1m%s\033[0m vs \033[1m%s\033[0m — %d key(s) in the base file\n' "$BASE" "$TARGET" "${#BASE_ORDER[@]}"
+
+  if [ "$TARGET_MISSING" -eq 1 ]; then
+    printf '\n%s template missing: %s does not exist\n' "$(paint fail '!!')" "$TARGET"
+  fi
+
+  if [ ${#MISSING[@]} -gt 0 ]; then
+    printf '\n%s (%d) — set in %s, not documented in %s\n' \
+      "$(paint fail 'missing')" "${#MISSING[@]}" "$BASE" "$TARGET"
+    for key in "${MISSING[@]}"; do printf '  %s\n' "$key"; done
+  fi
+
+  if [ ${#EXTRA[@]} -gt 0 ]; then
+    printf '\n%s (%d) — documented in %s, never set in %s\n' \
+      "$(paint warn 'extra')" "${#EXTRA[@]}" "$TARGET" "$BASE"
+    for key in "${EXTRA[@]}"; do printf '  %s\n' "$key"; done
+  fi
+
+  if [ ${#EMPTY[@]} -gt 0 ]; then
+    printf '\n%s (%d) — set to an empty value in %s\n' \
+      "$(paint warn 'empty')" "${#EMPTY[@]}" "$BASE"
+    for key in "${EMPTY[@]}"; do printf '  %s\n' "$key"; done
+  fi
+
+  if [ ${#SHAPE[@]} -gt 0 ]; then
+    printf '\n%s (%d) — value shape looks wrong\n' \
+      "$(paint warn 'shape')" "${#SHAPE[@]}"
+    for row in "${SHAPE[@]}"; do
+      printf '  %-32s %s\n' "${row%%|*}" "${row#*|}"
+    done
+  fi
+
+  printf '\n'
+  if [ "$drift" -eq 0 ]; then
+    printf '%s no drift: %d key(s) line up\n' "$(paint ok 'ok:')" "${#BASE_ORDER[@]}"
+  else
+    printf '%s %d missing · %d extra · %d empty · %d shape\n' \
+      "$(paint fail 'drift:')" "${#MISSING[@]}" "${#EXTRA[@]}" "${#EMPTY[@]}" "${#SHAPE[@]}"
+    [ "$STRICT" -eq 1 ] && printf '%s\n' "$(paint dim '(--strict: exiting 1)')"
+  fi
+fi
+
+devctl_log "envdiff: ${#MISSING[@]} missing, ${#EXTRA[@]} extra, ${#EMPTY[@]} empty, ${#SHAPE[@]} shape, drift=$drift"
+
+if [ "$STRICT" -eq 1 ] && [ "$drift" -gt 0 ]; then
+  exit 1
+fi
+exit 0

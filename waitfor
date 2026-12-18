@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# waitfor — block until a port, host, URL or file is ready.
+#
+# Usage:
+#   waitfor --port 5432
+#   waitfor --host db.internal --port 5432
+#   waitfor --http http://localhost:3000/health
+#   waitfor --file /tmp/app.sock
+#
+# Targets (pick one):
+#   --port N          TCP connect to localhost:N
+#   --host H          host for --port (default: localhost)
+#   --http URL        ready when the URL answers 2xx or 3xx
+#   --file PATH       ready when PATH exists
+#
+# Options:
+#   --timeout N       give up after N seconds (default: 30)
+#   --interval N      first retry gap in seconds (default: 1, caps at 2)
+#   -q, --quiet       hide progress lines
+#   -h, --help        show this help
+#
+# Exit codes: 0 ready, 1 timed out, 2 usage error.
+# Read-only: the only write is the shared devctl log. Needs bash + coreutils;
+# HTTP uses curl when available, otherwise a plain bash /dev/tcp request.
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+HOST="localhost"
+PORT=""
+HTTP=""
+FILE=""
+TIMEOUT=30
+INTERVAL=1
+HOST_SET=0
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    --host)       need_val "$1" $#; HOST="$2"; HOST_SET=1; shift ;;
+    --host=*)     HOST="${1#*=}"; HOST_SET=1 ;;
+    --port)       need_val "$1" $#; PORT="$2"; shift ;;
+    --port=*)     PORT="${1#*=}" ;;
+    --http)       need_val "$1" $#; HTTP="$2"; shift ;;
+    --http=*)     HTTP="${1#*=}" ;;
+    --file)       need_val "$1" $#; FILE="$2"; shift ;;
+    --file=*)     FILE="${1#*=}" ;;
+    --timeout)    need_val "$1" $#; TIMEOUT="$2"; shift ;;
+    --timeout=*)  TIMEOUT="${1#*=}" ;;
+    --interval)   need_val "$1" $#; INTERVAL="$2"; shift ;;
+    --interval=*) INTERVAL="${1#*=}" ;;
+    -*)           echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)            echo "Unexpected argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# ---------- validate --------------------------------------------------------
+case "$TIMEOUT" in
+  ''|*[!0-9]*) echo "--timeout must be a positive integer (seconds)" >&2; exit 2 ;;
+esac
+[ "$TIMEOUT" -ge 1 ] || { echo "--timeout must be a positive integer (seconds)" >&2; exit 2; }
+
+if ! [[ "$INTERVAL" =~ ^([0-9]+([.][0-9]+)?|[.][0-9]+)$ ]]; then
+  echo "--interval must be a positive number (seconds)" >&2
+  exit 2
+fi
+awk -v i="$INTERVAL" 'BEGIN{exit !(i>0)}' || { echo "--interval must be a positive number (seconds)" >&2; exit 2; }
+
+targets=0
+[ -n "$PORT" ] && targets=$((targets + 1))
+[ -n "$HTTP" ] && targets=$((targets + 1))
+[ -n "$FILE" ] && targets=$((targets + 1))
+[ "$targets" -eq 1 ] || { echo "Pick exactly one target: --port, --http or --file (try --help)" >&2; exit 2; }
+if [ "$HOST_SET" -eq 1 ] && [ -z "$PORT" ]; then
+  echo "--host only makes sense with --port" >&2
+  exit 2
+fi
+
+if [ -n "$PORT" ]; then
+  case "$PORT" in
+    ''|*[!0-9]*) echo "--port must be a number between 1 and 65535" >&2; exit 2 ;;
+  esac
+  { [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ]; } || { echo "--port must be a number between 1 and 65535" >&2; exit 2; }
+fi
+
+if [ -n "$HTTP" ]; then
+  case "$HTTP" in
+    http://*|https://*) ;;
+    *) echo "--http needs an http:// or https:// URL" >&2; exit 2 ;;
+  esac
+fi
+
+if [ -n "$HTTP" ]; then
+  TARGET_DESC="$HTTP"
+elif [ -n "$FILE" ]; then
+  TARGET_DESC="file $FILE"
+else
+  TARGET_DESC="$HOST:$PORT"
+fi
+
+INTERVAL_MS=$(awk -v i="$INTERVAL" 'BEGIN{printf "%d", i*1000}')
+[ "$INTERVAL_MS" -ge 1 ] || INTERVAL_MS=1
+MAX_SLEEP_MS=2000
+[ "$INTERVAL_MS" -gt "$MAX_SLEEP_MS" ] && MAX_SLEEP_MS="$INTERVAL_MS"
+
+# ---------- probes ----------------------------------------------------------
+tcp_check() {
+  local h="$1" p="$2" limit="$3"
+  if have timeout; then
+    timeout "$limit" bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$h" "$p" 2>/dev/null
+  else
+    bash -c 'exec 3<>/dev/tcp/"$1"/"$2"' _ "$h" "$p" 2>/dev/null
+  fi
+}
+
+http_check_bash() {
+  # Minimal HTTP/1.0 request over /dev/tcp — http:// only, no TLS.
+  local url="$1" rest hostport path host port line code
+  rest="${url#http://}"
+  hostport="${rest%%/*}"
+  if [ "$rest" = "$hostport" ]; then path="/"; else path="/${rest#*/}"; fi
+  host="${hostport%%:*}"
+  if [ "$hostport" = "$host" ]; then port=80; else port="${hostport##*:}"; fi
+  exec 3<>"/dev/tcp/$host/$port" 2>/dev/null || return 1
+  printf 'GET %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n' "$path" "$hostport" >&3 2>/dev/null || {
+    exec 3<&- 2>/dev/null
+    return 1
+  }
+  IFS= read -r line <&3
+  exec 3<&- 2>/dev/null
+  code="${line#HTTP/1.[01] }"
+  code="${code%% *}"
+  case "$code" in 2*|3*) return 0 ;; *) return 1 ;; esac
+}
+
+http_check() {
+  local url="$1" limit="$2"
+  if have curl; then
+    local code
+    code=$(curl -s -o /dev/null --max-time "$limit" -w '%{http_code}' "$url" 2>/dev/null) || return 1
+    case "$code" in 2*|3*) return 0 ;; *) return 1 ;; esac
+  fi
+  case "$url" in
+    http://*) http_check_bash "$url" ;;
+    *) return 1 ;;
+  esac
+}
+
+check_ready() {
+  local limit="$1"
+  if [ -n "$HTTP" ]; then
+    http_check "$HTTP" "$limit"
+  elif [ -n "$FILE" ]; then
+    [ -e "$FILE" ]
+  else
+    tcp_check "$HOST" "$PORT" "$limit"
+  fi
+}
+
+# ---------- wait loop -------------------------------------------------------
+start=$(now_ms)
+deadline=$((start + TIMEOUT * 1000))
+attempts=0
+sleep_ms=$INTERVAL_MS
+
+while :; do
+  now=$(now_ms)
+  [ "$now" -ge "$deadline" ] && break
+
+  attempts=$((attempts + 1))
+  remaining=$((deadline - now))
+  limit=$((remaining / 1000))
+  [ "$limit" -lt 1 ] && limit=1
+
+  if check_ready "$limit"; then
+    elapsed=$(( $(now_ms) - start ))
+    secs=$(awk -v ms="$elapsed" 'BEGIN{printf "%.1f", ms/1000}')
+    printf '%s %s after %d attempt(s) in %ss\n' "$(paint ok 'ready:')" "$TARGET_DESC" "$attempts" "$secs"
+    devctl_log "waitfor ready: $TARGET_DESC attempts=$attempts elapsed=${secs}s"
+    exit 0
+  fi
+
+  now=$(now_ms)
+  remaining=$((deadline - now))
+  [ "$remaining" -le 0 ] && break
+
+  [ "${DEVCTL_QUIET:-0}" -ne 1 ] && printf 'waiting for %s ... attempt %d\n' "$TARGET_DESC" "$attempts" >&2
+
+  [ "$sleep_ms" -gt "$remaining" ] && sleep_ms="$remaining"
+  sleep_s=$(awk -v ms="$sleep_ms" 'BEGIN{printf "%.3f", ms/1000}')
+  sleep "$sleep_s"
+
+  sleep_ms=$((sleep_ms * 2))
+  [ "$sleep_ms" -gt "$MAX_SLEEP_MS" ] && sleep_ms="$MAX_SLEEP_MS"
+done
+
+printf 'timeout: %s not ready after %ss (%d attempt(s))\n' "$TARGET_DESC" "$TIMEOUT" "$attempts" >&2
+devctl_log "waitfor timeout: $TARGET_DESC attempts=$attempts timeout=${TIMEOUT}s"
+exit 1
