@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# netcheck — why can't this machine reach that host? One block per layer.
+#
+# Usage:
+#   netcheck github.com                      # dns, tcp 443, tls expiry
+#   netcheck github.com registry.npmjs.org
+#   netcheck --timeout 2 10.255.255.1        # fail fast, exit 1
+#   netcheck --http github.com               # also fetch https status
+#   netcheck --json github.com | jq .        # per-host, per-layer results
+#
+# Layers, in order:
+#   dns   getent ahostsv4/ahostsv6 — addresses and how long it took
+#   tcp   connect to 443 via bash /dev/tcp — bounded by --timeout
+#   tls   openssl handshake, chain verify, and certificate expiry
+#   http  status code (only with --http; needs curl)
+#
+# Certificate expiry closer than --warn-days (default 14) is a failure,
+# as is an expired or unverifiable certificate.
+# --timeout N (default 5s) bounds every single step, so an unreachable
+# host never hangs the run.
+#
+# Proxy: HTTP_PROXY / HTTPS_PROXY / NO_PROXY are shown when set. The tcp
+# and tls layers use /dev/tcp and openssl directly, so they BYPASS any
+# proxy; only the http layer goes through it. If a proxy is set and the
+# host is not covered by NO_PROXY, you get a warning explaining that a
+# proxy-only test can disagree with tcp/tls.
+#
+# Deps: getent, bash /dev/tcp, openssl (+ curl for --http). No jq needed.
+# Exit: 0 all layers ok, 1 at least one fail, 2 usage error.
+#
+# Flags:
+#   -t, --timeout N     per-step limit in seconds (default 5)
+#   -w, --warn-days N   fail when the cert expires in fewer days (default 14)
+#       --http          also fetch https://host/ and report the status
+#   -j, --json          emit {"hosts":[{host,ok,layers:[{layer,status,ms,detail}]}]}
+#   -h, --help          show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+TIMEOUT=5
+WARN_DAYS=14
+DO_HTTP=0
+JSON=0
+HOSTS=()
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -t|--timeout)    need_val "$1" $#; TIMEOUT="$2"; shift ;;
+    --timeout=*)     TIMEOUT="${1#*=}" ;;
+    -w|--warn-days)  need_val "$1" $#; WARN_DAYS="$2"; shift ;;
+    --warn-days=*)   WARN_DAYS="${1#*=}" ;;
+    --http)          DO_HTTP=1 ;;
+    -j|--json)       JSON=1 ;;
+    --)              shift; while [ $# -gt 0 ]; do HOSTS+=("$1"); shift; done; break ;;
+    -*)              echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)               HOSTS+=("$1") ;;
+  esac
+  shift
+done
+
+case "$TIMEOUT" in
+  ''|*[!0-9]*) echo "--timeout must be a positive integer (seconds)" >&2; exit 2 ;;
+esac
+[ "$TIMEOUT" -gt 0 ] || { echo "--timeout must be a positive integer (seconds)" >&2; exit 2; }
+case "$WARN_DAYS" in
+  ''|*[!0-9]*) echo "--warn-days must be a non-negative integer" >&2; exit 2 ;;
+esac
+if [ "${#HOSTS[@]}" -eq 0 ]; then
+  echo "Usage: netcheck [--timeout N] [--warn-days N] [--http] [--json] host [host...]" >&2
+  exit 2
+fi
+
+# ---------- helpers ---------------------------------------------------------
+fmt_ms() {
+  local ms="$1"
+  if [ "$ms" -lt 1 ]; then echo "<1ms"; else echo "${ms}ms"; fi
+}
+
+is_ip() {
+  case "$1" in
+    *:*) return 0 ;;
+  esac
+  [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]
+}
+
+jesc() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/}
+  printf '%s' "$s"
+}
+
+RESOLVER=$(awk '/^[[:space:]]*nameserver/{printf "%s ", $2}' /etc/resolv.conf 2>/dev/null)
+RESOLVER=${RESOLVER% }
+[ -n "$RESOLVER" ] || RESOLVER="system resolver"
+
+# ---------- proxy environment ----------------------------------------------
+PROXY_TCP_BYPASS_NOTE="tcp/tls use /dev/tcp and openssl directly and bypass the proxy; only the http layer uses it"
+
+proxy_env() {
+  # prints "NAME=value" lines for every proxy variable that is set
+  local v
+  for v in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy; do
+    [ -n "${!v:-}" ] && printf '%s=%s\n' "$v" "${!v}"
+  done
+}
+
+in_no_proxy() {
+  local host="$1" np="${NO_PROXY:-${no_proxy:-}}" entry
+  [ -n "$np" ] || return 1
+  local IFS=','
+  for entry in $np; do
+    entry="${entry// /}"
+    [ -z "$entry" ] && continue
+    [ "$entry" = "*" ] && return 0
+    entry="${entry#.}"
+    case "$host" in
+      "$entry"|*."$entry") return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# ---------- results collection ---------------------------------------------
+H_HOSTS=()
+L_HOST=()     # index into H_HOSTS
+L_LAYER=()
+L_STATUS=()
+L_MS=()
+L_DETAIL=()
+
+HOST_OK=()    # 1 ok, 0 fail
+
+rec() { # rec <hostidx> <layer> <status> <ms> <detail>
+  L_HOST+=("$1"); L_LAYER+=("$2"); L_STATUS+=("$3"); L_MS+=("$4"); L_DETAIL+=("$5")
+}
+
+# ---------- checks ----------------------------------------------------------
+check_host() {
+  local hi="$1" host="$2"
+  local t0 t1 ms
+
+  # ---- dns ----
+  local out4 out6 v4 v6
+  t0=$(now_ms)
+  out4=$(timeout "$TIMEOUT" getent ahostsv4 "$host" 2>/dev/null | awk '$2=="STREAM"{print $1}' | awk '!s[$0]++')
+  out6=$(timeout "$TIMEOUT" getent ahostsv6 "$host" 2>/dev/null | awk '$2=="STREAM"{print $1}' | awk '!s[$0]++')
+  t1=$(now_ms); ms=$((t1 - t0))
+  v4=$(printf '%s\n' "$out4" | awk 'NF{printf "%s%s", (n++?", ":""), $1}' | sed 's/, /, /g')
+  v4=$(printf '%s' "$v4" | cut -c1-80)
+  v6=$(printf '%s\n' "$out6" | awk 'NF{printf "%s%s", (n++?" " : ""), $1}' | cut -c1-60)
+
+  if [ -z "$out4" ] && [ -z "$out6" ]; then
+    if [ "$ms" -ge $((TIMEOUT * 1000 - 50)) ]; then
+      rec "$hi" dns fail "$ms" "timed out after ${TIMEOUT}s (resolver: $RESOLVER)"
+    else
+      rec "$hi" dns fail "$ms" "no address (resolver: $RESOLVER)"
+    fi
+    rec "$hi" tcp skip 0 "dns failed"
+    rec "$hi" tls skip 0 "dns failed"
+    [ "$DO_HTTP" -eq 1 ] && rec "$hi" http skip 0 "dns failed"
+    HOST_OK+=("0")
+    return
+  fi
+
+  local dnsdetail="$v4"
+  [ -n "$dnsdetail" ] || dnsdetail="(no A)"
+  if [ -n "$v6" ]; then
+    dnsdetail="$dnsdetail · v6: $v6"
+  else
+    dnsdetail="$dnsdetail · no AAAA"
+  fi
+  rec "$hi" dns ok "$ms" "$dnsdetail"
+
+  # ---- tcp 443 ----
+  t0=$(now_ms)
+  timeout "$TIMEOUT" bash -c 'exec 3<>/dev/tcp/$1/443' _ "$host" 2>/dev/null
+  local trc=$?
+  t1=$(now_ms); ms=$((t1 - t0))
+  if [ "$trc" -eq 0 ]; then
+    rec "$hi" tcp ok "$ms" "port 443 open"
+  else
+    if [ "$trc" -eq 124 ]; then
+      rec "$hi" tcp fail "$ms" "connect timed out after ${TIMEOUT}s"
+    else
+      rec "$hi" tcp fail "$ms" "connection refused or unreachable"
+    fi
+    rec "$hi" tls skip 0 "tcp failed"
+    [ "$DO_HTTP" -eq 1 ] && rec "$hi" http skip 0 "tcp failed"
+    HOST_OK+=("0")
+    return
+  fi
+
+  # ---- tls ----
+  local sni=() out pem end end_s now_s days verify
+  is_ip "$host" || sni=(-servername "$host")
+  t0=$(now_ms)
+  out=$(timeout "$TIMEOUT" openssl s_client -connect "$host:443" "${sni[@]}" -showcerts </dev/null 2>&1)
+  t1=$(now_ms); ms=$((t1 - t0))
+  pem=$(printf '%s\n' "$out" | openssl x509 -noout -enddate 2>/dev/null | sed -n 's/^notAfter=//p')
+  verify=$(printf '%s\n' "$out" | sed -n 's/^Verify return code: /rc: /p' | head -n1)
+  now_s=$(date +%s)
+
+  if [ -z "$pem" ]; then
+    local why="handshake failed"
+    printf '%s\n' "$out" | grep -qi 'errno=110\|timed out' && why="handshake timed out after ${TIMEOUT}s"
+    rec "$hi" tls fail "$ms" "$why"
+    [ "$DO_HTTP" -eq 1 ] && rec "$hi" http skip 0 "tls failed"
+    HOST_OK+=("0")
+    return
+  fi
+
+  end_s=$(date -d "$pem" +%s 2>/dev/null || echo "")
+  if [ -z "$end_s" ]; then
+    rec "$hi" tls fail "$ms" "could not parse certificate end date ($pem)"
+    HOST_OK+=("0")
+    return
+  fi
+  days=$(( (end_s - now_s) / 86400 ))
+  local until_date
+  until_date=$(date -d "$pem" +%F 2>/dev/null || echo "?")
+
+  case "$verify" in
+    "rc: 0 "*) ;;   # verified: "rc: 0 (ok)" or "rc: 0 (unable...)" start with 0
+    *)
+      if [ -n "$verify" ]; then
+        rec "$hi" tls fail "$ms" "certificate did not verify (${verify#rc: }) — expires $until_date"
+        [ "$DO_HTTP" -eq 1 ] && rec "$hi" http skip 0 "tls failed"
+        HOST_OK+=("0")
+        return
+      fi
+      ;;
+  esac
+
+  if [ "$end_s" -le "$now_s" ]; then
+    rec "$hi" tls fail "$ms" "EXPIRED on $until_date"
+    [ "$DO_HTTP" -eq 1 ] && rec "$hi" http fail 0 "certificate expired"
+    HOST_OK+=("0")
+    return
+  fi
+
+  if [ "$days" -lt "$WARN_DAYS" ]; then
+    rec "$hi" tls fail "$ms" "expires in ${days}d ($until_date) — under --warn-days $WARN_DAYS"
+  else
+    rec "$hi" tls ok "$ms" "verified, expires in ${days}d ($until_date)"
+  fi
+
+  # ---- http (optional) ----
+  if [ "$DO_HTTP" -eq 1 ]; then
+    if ! have curl; then
+      rec "$hi" http warn 0 "curl not installed — skipped"
+    else
+      local cres code
+      t0=$(now_ms)
+      cres=$(timeout $((TIMEOUT + 1)) curl -sS -o /dev/null \
+        --max-time "$TIMEOUT" -w '%{http_code}' "https://$host/" 2>/dev/null)
+      local crc=$?
+      t1=$(now_ms); ms=$((t1 - t0))
+      if [ "$crc" -ne 0 ] || [ -z "$cres" ]; then
+        if [ "$crc" -eq 124 ] || [ "$crc" -eq 28 ]; then
+          rec "$hi" http fail "$ms" "timed out after ${TIMEOUT}s"
+        else
+          rec "$hi" http fail "$ms" "request failed (curl exit $crc)"
+        fi
+      else
+        code="$cres"
+        case "$code" in
+          2??|3??) rec "$hi" http ok "$ms" "HTTP $code" ;;
+          4??)     rec "$hi" http warn "$ms" "HTTP $code (server reachable)" ;;
+          *)       rec "$hi" http fail "$ms" "HTTP $code" ;;
+        esac
+      fi
+    fi
+  fi
+
+  # host ok iff none of its layers failed
+  local ok=1 i
+  for i in "${!L_HOST[@]}"; do
+    [ "${L_HOST[$i]}" = "$hi" ] || continue
+    [ "${L_STATUS[$i]}" = fail ] && ok=0
+  done
+  HOST_OK+=("$ok")
+}
+
+# ---------- run -------------------------------------------------------------
+for h in "${HOSTS[@]}"; do
+  H_HOSTS+=("$h")
+  check_host "$(( ${#H_HOSTS[@]} - 1 ))" "$h"
+done
+
+total_fail=0
+for s in "${L_STATUS[@]}"; do
+  [ "$s" = fail ] && total_fail=$((total_fail + 1))
+done
+
+# ---------- json ------------------------------------------------------------
+if [ "$JSON" -eq 1 ]; then
+  printf '{"hosts":['
+  for hi in "${!H_HOSTS[@]}"; do
+    [ "$hi" -gt 0 ] && printf ','
+    printf '{"host":"%s","ok":%s,"layers":[' \
+      "$(jesc "${H_HOSTS[$hi]}")" "$([ "${HOST_OK[$hi]}" = 1 ] && echo true || echo false)"
+    local_first=1
+    for li in "${!L_HOST[@]}"; do
+      [ "${L_HOST[$li]}" = "$hi" ] || continue
+      [ "$local_first" -eq 1 ] || printf ','
+      local_first=0
+      printf '{"layer":"%s","status":"%s","ms":%s,"detail":"%s"}' \
+        "${L_LAYER[$li]}" "${L_STATUS[$li]}" "${L_MS[$li]}" "$(jesc "${L_DETAIL[$li]}")"
+    done
+    printf ']}'
+  done
+  printf '],"timeout":%s,"warn_days":%s,"http":%s,"proxy":{' "$TIMEOUT" "$WARN_DAYS" \
+    "$([ "$DO_HTTP" -eq 1 ] && echo true || echo false)"
+  pfirst=1
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    [ "$pfirst" -eq 1 ] || printf ','
+    pfirst=0
+    printf '"%s":"%s"' "$(jesc "${line%%=*}")" "$(jesc "${line#*=}")"
+  done <<EOF
+$(proxy_env)
+EOF
+  printf '}}\n'
+  devctl_log "netcheck json: ${#H_HOSTS[@]} host(s), ${total_fail} failing layer(s)"
+  [ "$total_fail" -eq 0 ] && exit 0 || exit 1
+fi
+
+# ---------- human output ----------------------------------------------------
+printf '\n\033[1mnetcheck\033[0m — %d host(s), timeout %ss, warn under %sd\n' \
+  "${#H_HOSTS[@]}" "$TIMEOUT" "$WARN_DAYS"
+
+# proxy section (only when set)
+if [ -n "$(proxy_env)" ]; then
+  printf '\n\033[1;36mProxy environment\033[0m\n'
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    printf '  %-22s %s\n' "${line%%=*}" "${line#*=}"
+  done <<EOF
+$(proxy_env)
+EOF
+  printf '  \033[33mwarn\033[0m  %s\n' "$PROXY_TCP_BYPASS_NOTE"
+fi
+
+for hi in "${!H_HOSTS[@]}"; do
+  host="${H_HOSTS[$hi]}"
+  printf '\n\033[1m%s\033[0m' "$host"
+  # proxy warning when set and host not in NO_PROXY
+  if [ -n "${HTTP_PROXY:-${HTTPS_PROXY:-${http_proxy:-${https_proxy:-}}}}" ]; then
+    if ! in_no_proxy "$host"; then
+      printf '  \033[33m(proxy set, host not in NO_PROXY — http goes via proxy, tcp/tls do not)\033[0m'
+    fi
+  fi
+  printf '\n'
+  for li in "${!L_HOST[@]}"; do
+    [ "${L_HOST[$li]}" = "$hi" ] || continue
+    st="${L_STATUS[$li]}"
+    case "$st" in
+      ok|warn|fail) word=$(printf '%-4s' "$st") ;;
+      skip)         word="skip" ;;
+      *)            word="$st" ;;
+    esac
+    printf '  %-7s %s  %s' "${L_LAYER[$li]}" "$(paint "$st" "$word")" "${L_DETAIL[$li]}"
+    if [ "$st" != skip ] && [ "${L_MS[$li]}" != 0 ]; then
+      printf '  \033[2m%s\033[0m' "$(fmt_ms "${L_MS[$li]}")"
+    fi
+    printf '\n'
+  done
+done
+
+printf '\n'
+if [ "$total_fail" -gt 0 ]; then
+  printf '\033[31m✗ %d failing layer(s)\033[0m across %d host(s)\n' "$total_fail" "${#H_HOSTS[@]}"
+  devctl_log "netcheck: ${total_fail} failing layer(s) across ${#H_HOSTS[@]} host(s)"
+  exit 1
+fi
+printf '\033[32m✓ all layers ok\033[0m across %d host(s)\n' "${#H_HOSTS[@]}"
+devctl_log "netcheck: all layers ok across ${#H_HOSTS[@]} host(s)"
+exit 0

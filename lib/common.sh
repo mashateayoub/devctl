@@ -91,6 +91,28 @@ dir_size_kb() {
 # have <cmd>
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# paint <ok|warn|fail|dim> <text>  — colour a status word, never a whole line
+paint() {
+  case "$1" in
+    ok)   printf '\033[32m%s\033[0m' "$2" ;;
+    warn) printf '\033[33m%s\033[0m' "$2" ;;
+    fail) printf '\033[31m%s\033[0m' "$2" ;;
+    dim)  printf '\033[2m%s\033[0m' "$2" ;;
+    *)    printf '%s' "$2" ;;
+  esac
+}
+
+# now_ms — wall clock in milliseconds (needs bash 5+ for EPOCHREALTIME)
+now_ms() {
+  local t="${EPOCHREALTIME:-}"
+  if [ -z "$t" ]; then
+    echo $(( $(date +%s) * 1000 ))
+    return
+  fi
+  t=${t//[.,]/}
+  echo $(( 10#$t / 1000 ))
+}
+
 # remove_path <path> [label]  — guarded rm -rf; never touches .git / Trash
 remove_path() {
   local p="$1" label="${2:-$1}"

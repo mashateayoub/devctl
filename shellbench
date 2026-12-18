@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# shellbench — how long does your shell take to start, and who is to blame?
+#
+# Usage:
+#   shellbench                    # current shell, then the other one, 5 runs each
+#   shellbench -n 10              # more runs for a steadier median
+#   shellbench --shell bash       # measure only bash
+#   shellbench --trace            # rank sourced files by time
+#   shellbench --shell zsh --trace -n 5
+#
+# Startup is timed as:  $shell -i -c exit </dev/null >/dev/null 2>&1
+# after one warmup run. Reports median and p95 (nearest-rank) in ms.
+#
+# --trace adds a separate traced pass per shell using PS4 timestamps, then
+# lists the slowest sourced files by total ms, the traced line count, and
+# the slowest single step. Traced paths are the real sourced files; the
+# trace pass adds overhead, so use it for ranking rather than absolute ms.
+#
+# Shells: zsh and bash. With no --shell, the current login shell is measured
+# first and the other follows if installed; missing shells are skipped with
+# a note, so a machine without zsh still works.
+# Deps: bash 5+ (EPOCHREALTIME), awk, sort, sed, head.
+# Read-only: writes nothing except the log.
+# Exit: 0 measured, 1 requested shell missing, 2 usage error.
+#
+# Flags:
+#   -n N, --runs N      timed runs (default 5, minimum 3)
+#   -s SH, --shell SH   zsh or bash (default: current shell + the other)
+#   -t, --trace         trace sourced files and rank them by time
+#   -h, --help          show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+RUNS=5
+SHELL_REQ=""
+TRACE=0
+TOP=10
+
+need_val() {
+  [ "$2" -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+}
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -n|--runs)       need_val "$1" $#; RUNS="$2"; shift ;;
+    -n=*|--runs=*)   RUNS="${1#*=}" ;;
+    -s|--shell)      need_val "$1" $#; SHELL_REQ="$2"; shift ;;
+    --shell=*)       SHELL_REQ="${1#*=}" ;;
+    -t|--trace)      TRACE=1 ;;
+    -*)              echo "Unknown flag: $1 (try --help)" >&2; exit 2 ;;
+    *)               echo "Unexpected argument: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+case "$RUNS" in
+  ''|*[!0-9]*) echo "-n must be an integer >= 3" >&2; exit 2 ;;
+esac
+[ "$RUNS" -ge 3 ] || { echo "-n must be an integer >= 3" >&2; exit 2; }
+
+if [ -n "$SHELL_REQ" ]; then
+  case "$SHELL_REQ" in
+    zsh|bash) ;;
+    *) echo "--shell must be zsh or bash" >&2; exit 2 ;;
+  esac
+fi
+
+which_shell() { type -P "$1" 2>/dev/null; }
+
+# ---------- which shells to measure -----------------------------------------
+SELECTED=()
+if [ -n "$SHELL_REQ" ]; then
+  if which_shell "$SHELL_REQ" >/dev/null; then
+    SELECTED+=("$SHELL_REQ")
+  else
+    echo "shellbench: $SHELL_REQ is not installed — nothing to measure" >&2
+    exit 1
+  fi
+else
+  current="${SHELL##*/}"
+  case "$current" in
+    zsh|bash)
+      if which_shell "$current" >/dev/null; then
+        SELECTED+=("$current")
+      fi
+      ;;
+    "") : ;;
+    *) echo "shellbench: current shell '$current' is not zsh/bash — measuring what is available" >&2 ;;
+  esac
+  for s in zsh bash; do
+    case " ${SELECTED[*]:-} " in
+      *" $s "*) continue ;;
+    esac
+    if which_shell "$s" >/dev/null; then
+      SELECTED+=("$s")
+    else
+      echo "shellbench: $s not installed — skipped" >&2
+    fi
+  done
+fi
+if [ "${#SELECTED[@]}" -eq 0 ]; then
+  echo "shellbench: no supported shell found (need zsh or bash)" >&2
+  exit 1
+fi
+
+# ---------- timing -----------------------------------------------------------
+measure() {
+  local name="$1" bin="$2"
+  local i t0 t1 elapsed runs_str sorted n median idx p95 min max
+  local samples=()
+
+  "$bin" -i -c exit </dev/null >/dev/null 2>&1 || true
+
+  for ((i = 0; i < RUNS; i++)); do
+    t0=$(now_ms)
+    "$bin" -i -c exit </dev/null >/dev/null 2>&1 || true
+    t1=$(now_ms)
+    elapsed=$((t1 - t0))
+    [ "$elapsed" -lt 0 ] && elapsed=0
+    samples+=("$elapsed")
+  done
+
+  mapfile -t sorted < <(printf '%s\n' "${samples[@]}" | sort -n)
+  n=${#sorted[@]}
+  if [ $((n % 2)) -eq 1 ]; then
+    median=${sorted[$((n / 2))]}
+  else
+    median=$(((sorted[$((n / 2 - 1))] + sorted[$((n / 2))]) / 2))
+  fi
+  idx=$(((95 * n + 99) / 100 - 1))
+  [ "$idx" -lt 0 ] && idx=0
+  [ "$idx" -ge "$n" ] && idx=$((n - 1))
+  p95=${sorted[$idx]}
+  min=${sorted[0]}
+  max=${sorted[$((n - 1))]}
+  runs_str="${samples[*]}"
+
+  local med_painted
+  if [ "$median" -le 300 ]; then
+    med_painted=$(paint ok "${median} ms")
+  elif [ "$median" -le 800 ]; then
+    med_painted=$(paint warn "${median} ms")
+  else
+    med_painted=$(paint fail "${median} ms")
+  fi
+
+  printf '%s  %s\n' "$name" "$(paint dim "$bin")"
+  printf '  runs:   %s ms\n' "$runs_str"
+  printf '  median: %s   p95: %s ms   (min %s, max %s) over %s runs\n' \
+    "$med_painted" "$p95" "$min" "$max" "$RUNS"
+
+  devctl_log "shell=$name runs=$RUNS median=${median}ms p95=${p95}ms min=${min}ms max=${max}ms"
+}
+
+# ---------- trace parsing ----------------------------------------------------
+AWK_TRACE=$(cat <<'AWK'
+function to_ms(ts,   p, sec, frac) {
+  p = index(ts, ".")
+  if (p == 0) return ts * 1000
+  sec = substr(ts, 1, p - 1)
+  frac = substr(ts, p + 1)
+  frac = substr(frac "000", 1, 3)
+  return sec * 1000 + frac + 0
+}
+
+function note(ts_s, file, line,   t, d) {
+  if (file == "") file = "(main shell)"
+  t = to_ms(ts_s)
+  if (seen) {
+    d = t - prev_t
+    if (d < 0) d = 0
+    ms[prev_file] += d
+    total_ms += d
+    if (d > max_ms) { max_ms = d; max_file = prev_file; max_line = prev_line }
+  }
+  if (!(file in cnt)) { nfiles++; order[nfiles] = file }
+  cnt[file]++
+  total++
+  seen = 1
+  prev_t = t
+  prev_file = file
+  prev_line = line
+}
+
+{
+  if (kind == "zsh") {
+    if ($0 !~ /^[+][0-9]+\.[0-9]+ /) next
+    s = substr($0, 2)
+    sp = index(s, " ")
+    ts = substr(s, 1, sp - 1)
+    rest = substr(s, sp + 1)
+    sp2 = index(rest, " ")
+    if (sp2 > 0) tok = substr(rest, 1, sp2 - 1)
+    else tok = rest
+    sub(/>$/, "", tok)
+    line = ""
+    if (tok ~ /:[0-9]+$/) {
+      line = tok
+      sub(/^.*:/, "", line)
+      sub(/:[0-9]+$/, "", tok)
+    }
+    if (tok == "" || tok == "zsh") tok = "(main shell)"
+    note(ts, tok, line)
+  } else if (kind == "bash") {
+    if ($0 !~ /^[+]*T=[0-9]+\.[0-9]+ F=/) next
+    s = $0
+    sub(/^[+]*/, "", s)
+    split(s, a, " ")
+    ts = substr(a[1], 3)
+    file = substr(a[2], 3)
+    line = substr(a[3], 3)
+    note(ts, file, line)
+  }
+}
+
+END {
+  printf "S|%d|%d|%d|%d|%s|%s\n", total, nfiles, total_ms, max_ms, max_file, max_line
+  for (i = 1; i <= nfiles; i++) {
+    f = order[i]
+    pct = total_ms > 0 ? int(ms[f] * 100 / total_ms + 0.5) : 0
+    printf "%d\t%d\t%d\t%s\n", ms[f], cnt[f], pct, f
+  }
+}
+AWK
+)
+
+trace_shell() {
+  local name="$1" bin="$2" raw summary rows
+  local _ total nfiles total_ms max_ms max_file max_line
+
+  if [ "$name" = "zsh" ]; then
+    raw=$({ PS4='+$EPOCHREALTIME %x:%i> ' "$bin" -i -x -c exit </dev/null 2>&1 >/dev/null; } | awk -v kind=zsh "$AWK_TRACE")
+  else
+    raw=$({ PS4='+T=${EPOCHREALTIME} F=${BASH_SOURCE} L=${LINENO} ' "$bin" -i -x -c exit </dev/null 2>&1 >/dev/null; } | awk -v kind=bash "$AWK_TRACE")
+  fi
+
+  printf '\n%s  %s\n' "$name" "$(paint dim "$bin")"
+  if [ -z "$raw" ]; then
+    printf '  no trace lines captured\n'
+    devctl_log "trace shell=$name lines=0"
+    return 0
+  fi
+
+  summary=$(printf '%s\n' "$raw" | sed -n '1p')
+  rows=$(printf '%s\n' "$raw" | sed '1d')
+  IFS='|' read -r _ total nfiles total_ms max_ms max_file max_line <<<"$summary"
+
+  printf '  traced: %s lines across %s files, %s ms total\n' "$total" "$nfiles" "$total_ms"
+  if [ "${total_ms:-0}" -gt 0 ]; then
+    printf '  slowest step: %s ms in %s%s\n' "$max_ms" "$max_file" "${max_line:+:$max_line}"
+  fi
+  if [ -n "$rows" ]; then
+    printf '  %8s  %6s  %6s  %s\n' "ms" "share" "lines" "file"
+    printf '%s\n' "$rows" | sort -t $'\t' -k1,1nr | head -n "$TOP" |
+      while IFS=$'\t' read -r ms lines pct file; do
+        printf '  %6s ms  %5s  %6s  %s\n' "$ms" "${pct}%" "$lines" "$file"
+      done
+  fi
+
+  devctl_log "trace shell=$name lines=$total files=$nfiles total=${total_ms}ms slowest_step=${max_ms}ms slowest_file=$max_file"
+}
+
+# ---------- run --------------------------------------------------------------
+section "shell startup"
+first=1
+for name in "${SELECTED[@]}"; do
+  bin=$(which_shell "$name")
+  [ "$first" -eq 0 ] && echo
+  first=0
+  measure "$name" "$bin"
+done
+
+if [ "$TRACE" -eq 1 ]; then
+  section "shell trace"
+  for name in "${SELECTED[@]}"; do
+    bin=$(which_shell "$name")
+    trace_shell "$name" "$bin"
+  done
+fi

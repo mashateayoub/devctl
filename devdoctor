@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# devdoctor — is this machine ready to work? One command, one verdict.
+#
+# Usage:
+#   devdoctor                     # run every check
+#   devdoctor --only git,docker   # just those checks
+#   devdoctor --json | jq .       # machine-readable
+#   devdoctor --list              # what each check covers
+#
+# Checks: tools, path, git, ssh, docker, disk, shell.
+# Every check prints ok / warn / fail plus a one-line fix when it is not ok.
+# Warnings never fail the run — only real breakage does.
+#
+# Read-only: no sudo, no writes outside the log.
+# Exit codes: 0 healthy, 1 something failed, 2 usage error.
+#
+# Flags:
+#   -o, --only LIST   run only these checks (comma separated)
+#   -j, --json        emit { "checks": [ { name, status, detail, fix } ] }
+#   -l, --list        list check names and exit
+#   -h, --help        show this help
+set -uo pipefail
+
+. "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+DEVCTL_SELF="$0"
+
+ONLY=""
+JSON=0
+LIST=0
+
+while [ $# -gt 0 ]; do
+  if devctl_parse_common "$1"; then shift; continue; fi
+  case "$1" in
+    -o|--only)
+      [ $# -ge 2 ] || { echo "Missing value for $1" >&2; exit 2; }
+      ONLY="$2"; shift ;;
+    --only=*)  ONLY="${1#*=}" ;;
+    -j|--json) JSON=1 ;;
+    -l|--list) LIST=1 ;;
+    *) echo "Unknown flag: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+ALL_CHECKS="tools path git ssh docker disk shell"
+
+check_desc() {
+  case "$1" in
+    tools)  echo "required and optional binaries on PATH" ;;
+    path)   echo "PATH order, duplicates, and ~/bin present" ;;
+    git)    echo "git identity and default branch" ;;
+    ssh)    echo "~/.ssh permissions and keys" ;;
+    docker) echo "docker daemon reachable" ;;
+    disk)   echo "free space on / (warn under 15%, fail under 5%)" ;;
+    shell)  echo "shell rc files present and readable" ;;
+    *)      echo "" ;;
+  esac
+}
+
+# ---------- pick the checks to run ----------
+SELECTED=()
+if [ -n "$ONLY" ]; then
+  IFS=',' read -r -a wanted <<<"$ONLY"
+  for w in "${wanted[@]}"; do
+    w="${w// /}"
+    [ -z "$w" ] && continue
+    case " $ALL_CHECKS " in
+      *" $w "*) SELECTED+=("$w") ;;
+      *) echo "Unknown check: $w (see --list)" >&2; exit 2 ;;
+    esac
+  done
+  [ ${#SELECTED[@]} -gt 0 ] || { echo "No checks selected" >&2; exit 2; }
+else
+  read -r -a SELECTED <<<"$ALL_CHECKS"
+fi
+
+if [ "$LIST" -eq 1 ]; then
+  for c in "${SELECTED[@]}"; do
+    printf '%-8s %s\n' "$c" "$(check_desc "$c")"
+  done
+  exit 0
+fi
+
+# ---------- result collection ----------
+R_NAME=()
+R_STATUS=()
+R_DETAIL=()
+R_FIX=()
+
+add() {
+  R_NAME+=("$1"); R_STATUS+=("$2"); R_DETAIL+=("$3"); R_FIX+=("${4:-}")
+}
+
+# ---------- checks ----------
+check_tools() {
+  local req="git node python3" opt="docker rg fzf jq"
+  local missing_req="" missing_opt="" found=0 t
+  for t in $req; do
+    if have "$t"; then found=$((found + 1)); else missing_req="$missing_req $t"; fi
+  done
+  for t in $opt; do
+    if have "$t"; then found=$((found + 1)); else missing_opt="$missing_opt $t"; fi
+  done
+  if [ -n "$missing_req" ]; then
+    add tools fail "missing:${missing_req}" "install${missing_req} with your package manager"
+  elif [ -n "$missing_opt" ]; then
+    add tools warn "$found of 7 present — optional missing:${missing_opt}" \
+      "optional; install them if you use docker-janitor or the devctl menu"
+  else
+    add tools ok "all 7 present"
+  fi
+}
+
+check_path() {
+  local p seen="" dup="" nohome=""
+  local IFS=':'
+  for p in $PATH; do
+    [ -z "$p" ] && continue
+    case ":$seen:" in
+      *":$p:"*) dup="$dup $p" ;;
+    esac
+    seen="$seen:$p"
+  done
+  unset IFS
+  case ":$PATH:" in
+    *":$HOME/bin:"*) ;;
+    *) nohome="$nohome ~/bin" ;;
+  esac
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) nohome="$nohome ~/.local/bin" ;;
+  esac
+  local n
+  n=$(printf '%s' "$PATH" | tr ':' '\n' | grep -c . 2>/dev/null || echo 0)
+
+  if [ -n "$dup" ]; then
+    add path warn "$n entries — duplicate:${dup}" "remove the duplicate from your rc files"
+  elif [ -n "$nohome" ]; then
+    add path warn "$n entries, no duplicates — not on PATH:${nohome}" \
+      "add it to ~/.zshrc or ~/.bashrc"
+  else
+    add path ok "$n entries, no duplicates"
+  fi
+}
+
+check_git() {
+  if ! have git; then
+    add git fail "git not installed" "install git with your package manager"
+    return
+  fi
+  local name email br
+  name=$(git config --get user.name 2>/dev/null)
+  email=$(git config --get user.email 2>/dev/null)
+  br=$(git config --get init.defaultBranch 2>/dev/null)
+  if [ -z "$name" ] || [ -z "$email" ]; then
+    add git fail "identity incomplete (name=${name:-unset}, email=${email:-unset})" \
+      'git config --global user.name "Your Name"; git config --global user.email you@example.com'
+  elif [ -z "$br" ]; then
+    add git warn "identity ok ($name <$email>), init.defaultBranch unset" \
+      'git config --global init.defaultBranch main'
+  else
+    add git ok "$name <$email>, default branch $br"
+  fi
+}
+
+check_ssh() {
+  local d="$HOME/.ssh"
+  if [ ! -d "$d" ]; then
+    add ssh warn "no ~/.ssh directory" 'ssh-keygen -t ed25519 -C "you@this-machine"'
+    return
+  fi
+  local perms priv=0 pub=0 f
+  perms=$(stat -c '%a' "$d" 2>/dev/null || echo "?")
+  for f in "$d"/id_*; do
+    [ -e "$f" ] || continue
+    case "$f" in
+      *.pub) pub=$((pub + 1)) ;;
+      *) priv=$((priv + 1)) ;;
+    esac
+  done
+  if [ "$priv" -gt 0 ] && [ "$perms" != "700" ]; then
+    add ssh fail "~/.ssh is mode $perms with $priv private key(s) — ssh will refuse them" \
+      "chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_*"
+  elif [ "$priv" -eq 0 ]; then
+    add ssh warn "~/.ssh exists but holds no private keys" \
+      'ssh-keygen -t ed25519 -C "you@this-machine"'
+  else
+    add ssh ok "$priv private key(s), $pub public, ~/.ssh mode $perms"
+  fi
+}
+
+check_docker() {
+  if ! have docker; then
+    add docker warn "docker not installed (skipped)" "install docker if you need containers"
+    return
+  fi
+  if timeout 5 docker info >/dev/null 2>&1; then
+    local v
+    v=$(docker version --format '{{.Server.Version}}' 2>/dev/null)
+    add docker ok "daemon reachable${v:+ (server $v)}"
+  else
+    add docker warn "docker installed but the daemon is unreachable" \
+      "start it: systemctl start docker, or open Docker Desktop"
+  fi
+}
+
+check_disk() {
+  local total used free pct freepct
+  read -r total used free pct <<<"$(df -k / | awk 'NR==2{print $2, $3, $4, $5}')"
+  if [ -z "${free:-}" ]; then
+    add disk warn "could not read df output" "check that df works"
+    return
+  fi
+  freepct=$((100 - ${pct%\%}))
+  local detail="/ ${freepct}% free — $(humanize_kb "$free") of $(humanize_kb "$total")"
+  if [ "$freepct" -lt 5 ]; then
+    add disk fail "$detail" "free space: docker-janitor.sh --yes, then reclaim.sh"
+  elif [ "$freepct" -lt 15 ]; then
+    add disk warn "$detail" "run devstatus, then reclaim.sh"
+  else
+    add disk ok "$detail"
+  fi
+}
+
+check_shell() {
+  local cur rc="" found="" unreadable=0 f
+  cur=$(basename "${SHELL:-bash}")
+  case "$cur" in
+    zsh)  rc="$HOME/.zshrc" ;;
+    bash) rc="$HOME/.bashrc" ;;
+  esac
+  for f in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+    [ -f "$f" ] || continue
+    if [ -r "$f" ]; then
+      found="$found ${f##*/}"
+    else
+      unreadable=1
+    fi
+  done
+  if [ -n "$rc" ] && [ ! -r "$rc" ]; then
+    add shell warn "$cur is your shell but ${rc##*/} is missing or unreadable" \
+      "create ${rc##*/} or fix its permissions"
+  elif [ "$unreadable" -eq 1 ]; then
+    add shell warn "an rc file is unreadable (found:${found})" "check permissions on your rc files"
+  else
+    add shell ok "$cur, readable rc:${found:- none}"
+  fi
+}
+
+# ---------- run ----------
+for c in "${SELECTED[@]}"; do
+  "check_$c"
+done
+
+fails=0
+warns=0
+oks=0
+for s in "${R_STATUS[@]}"; do
+  case "$s" in
+    fail) fails=$((fails + 1)) ;;
+    warn) warns=$((warns + 1)) ;;
+    *) oks=$((oks + 1)) ;;
+  esac
+done
+
+jesc() {
+  local s="$1"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\t'/\\t}
+  printf '%s' "$s"
+}
+
+# ---------- output ----------
+if [ "$JSON" -eq 1 ]; then
+  printf '{"checks":['
+  for i in "${!R_NAME[@]}"; do
+    [ "$i" -gt 0 ] && printf ','
+    printf '{"name":"%s","status":"%s","detail":"%s","fix":"%s"}' \
+      "$(jesc "${R_NAME[$i]}")" "${R_STATUS[$i]}" \
+      "$(jesc "${R_DETAIL[$i]}")" "$(jesc "${R_FIX[$i]}")"
+  done
+  printf '],"summary":{"ok":%d,"warn":%d,"fail":%d},"healthy":%s}\n' \
+    "$oks" "$warns" "$fails" \
+    "$([ "$fails" -eq 0 ] && echo true || echo false)"
+  devctl_log "devdoctor json: ${oks} ok, ${warns} warn, ${fails} fail"
+  [ "$fails" -eq 0 ] && exit 0 || exit 1
+fi
+
+printf '\n\033[1mdevdoctor\033[0m — %s\n' "$(date '+%Y-%m-%d %H:%M')"
+for i in "${!R_NAME[@]}"; do
+  st="${R_STATUS[$i]}"
+  printf '  %-14s %s  %s\n' "${R_NAME[$i]}" "$(paint "$st" "$(printf '%-4s' "$st")")" "${R_DETAIL[$i]}"
+  if [ "$st" != "ok" ] && [ -n "${R_FIX[$i]}" ]; then
+    printf '  %-14s %s %s\n' "" "$(paint "$st" '   ↳')" "${R_FIX[$i]}"
+  fi
+done
+
+printf '\n'
+if [ "$fails" -gt 0 ]; then
+  printf '\033[31m✗ %d fail\033[0m, %d warn, %d ok — fix the fails above.\n' "$fails" "$warns" "$oks"
+  devctl_log "devdoctor: ${fails} fail, ${warns} warn, ${oks} ok"
+  exit 1
+elif [ "$warns" -gt 0 ]; then
+  printf '\033[33m✓ %d warn\033[0m, %d ok — usable, with caveats.\n' "$warns" "$oks"
+  devctl_log "devdoctor: ${warns} warn, ${oks} ok"
+  exit 0
+else
+  printf '\033[32m✓ all %d checks ok\033[0m — this machine is ready.\n' "$oks"
+  devctl_log "devdoctor: all ${oks} ok"
+  exit 0
+fi

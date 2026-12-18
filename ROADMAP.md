@@ -14,11 +14,11 @@ Every new tool keeps the same contract: read-only by default, `--yes` to act, no
 
 ### v0.2 — Know your machine
 
-- [ ] `devdoctor` — one-shot health check: required binaries, `PATH` order, git identity, SSH keys, Docker daemon, disk thresholds. Non-zero exit when unhealthy. → [#1](https://github.com/mashateayoub/devctl/issues/1)
+- [x] `devdoctor` — one-shot health check: required binaries, `PATH` order, git identity, SSH keys, Docker daemon, disk thresholds. Non-zero exit when unhealthy. → [#1](https://github.com/mashateayoub/devctl/issues/1)
   → Verify: `./devdoctor` exits 0 on a healthy box; `./devdoctor --json | jq .` parses; a missing tool yields exit 1 and a named fix.
-- [ ] `netcheck` — DNS, TCP connect, TLS expiry, and proxy env for a host list; answers "why can't I reach npm?". → [#2](https://github.com/mashateayoub/devctl/issues/2)
+- [x] `netcheck` — DNS, TCP connect, TLS expiry, and proxy env for a host list; answers "why can't I reach npm?". → [#2](https://github.com/mashateayoub/devctl/issues/2)
   → Verify: `./netcheck github.com registry.npmjs.org` prints per-check OK/FAIL; `--timeout 3` bounds runtime; an unreachable host fails without hanging.
-- [ ] `shellbench` — median interactive shell startup over N runs plus the slowest sourced files. → [#3](https://github.com/mashateayoub/devctl/issues/3)
+- [x] `shellbench` — median interactive shell startup over N runs plus the slowest sourced files. → [#3](https://github.com/mashateayoub/devctl/issues/3)
   → Verify: `./shellbench -n 5` prints median ms and the top five sources; `--shell bash` works.
 
 ### v0.3 — Reclaim more
