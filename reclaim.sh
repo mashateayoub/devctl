@@ -77,6 +77,8 @@ done
 [ ${#PATH_OF[@]} -eq 0 ] && { echo "No matching caches found."; exit 0; }
 [ $LIST_ONLY -eq 0 ] && { echo; printf 'Total reclaimable: %s\n' "$(humanize_kb "$TOTAL")"; }
 
+if [ $LIST_ONLY -eq 1 ]; then exit 0; fi
+
 if [ $DEVCTL_YES -ne 1 ]; then
   [ $LIST_ONLY -eq 0 ] && echo
   require_yes "$(humanize_kb "$TOTAL") left untouched" || true

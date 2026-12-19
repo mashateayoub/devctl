@@ -57,3 +57,10 @@ run node --list
 run repos
 run ports
 run backup
+
+# List mode stays read-only even when a caller also passes --yes.
+mkdir -p node_modules "$XDG_CACHE_HOME/puppeteer"
+touch node_modules/fixture "$XDG_CACHE_HOME/puppeteer/fixture"
+run node --list --yes .
+run reclaim --only puppeteer --yes --list
+[[ -f node_modules/fixture && -f "$XDG_CACHE_HOME/puppeteer/fixture" ]]

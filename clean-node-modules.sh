@@ -70,6 +70,7 @@ report_one() {
   local d="$1" label="${2:-node_modules}"
   if [ $LIST_ONLY -eq 1 ]; then
     echo "$d"
+    return 0
   else
     local kb; kb=$(dir_size_kb "$d")
     total_kb=$((total_kb + kb))
@@ -96,4 +97,4 @@ if [ $QUIET -eq 0 ] && [ $LIST_ONLY -eq 0 ]; then
   fi
 fi
 
-exit 0
+(( failed == 0 ))
