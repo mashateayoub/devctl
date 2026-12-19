@@ -84,7 +84,7 @@ require_yes() {
 # dir_size_kb <path>  — always prints a number
 dir_size_kb() {
   local kb
-  kb=$(du -sk "$1" 2>/dev/null | awk '{print $1}')
+  kb=$(du -sk "$1" 2>/dev/null | awk 'NR == 1 {print $1; exit}')
   echo "${kb:-0}"
 }
 
