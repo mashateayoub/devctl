@@ -9,7 +9,7 @@
 #
 set -uo pipefail
 
-DEVCTL_VERSION="v1.0.0"
+DEVCTL_VERSION="v1.0.1"
 DEVCTL_URL="https://github.com/mashateayoub/devctl"
 DIR="$(dirname "$(readlink -f "$0")")"
 DEVCTL_SELF="$0"

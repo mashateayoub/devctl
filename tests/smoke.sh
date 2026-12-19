@@ -28,7 +28,7 @@ MOCK
 chmod +x ../mocks/docker
 export PATH="$fixture/mocks:$PATH"
 run() { "$ctl" "$@" >/dev/null; }
-[[ $("$ctl" --version) == 'devctl v1.0.0 (https://github.com/mashateayoub/devctl)' ]]
+[[ $("$ctl" --version) == 'devctl v1.0.1 (https://github.com/mashateayoub/devctl)' ]]
 "$ctl" --print-entries > ../entries
 [[ $(wc -l < ../entries) == 20 ]]
 while IFS=$'\t' read -r alias script description; do
