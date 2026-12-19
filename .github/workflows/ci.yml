@@ -1,0 +1,16 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Bash scripts
+        run: |
+          mapfile -t scripts < <(git grep -l '^#!/usr/bin/env bash')
+          for script in "${scripts[@]}"; do bash -n "$script"; done
+          shellcheck --severity=error "${scripts[@]}"
+      - name: Exercise the dispatcher and all tools
+        run: bash tests/smoke.sh

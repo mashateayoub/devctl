@@ -49,7 +49,7 @@ TARGETS=(
   "puppeteer|${XDG_CACHE_HOME:-$HOME/.cache}/puppeteer"
 )
 
-declare -A PATH_OF ACTION
+declare -A PATH_OF=() ACTION=()
 TOTAL=0
 
 for t in "${TARGETS[@]}"; do
