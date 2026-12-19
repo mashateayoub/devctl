@@ -64,3 +64,20 @@ touch node_modules/fixture "$XDG_CACHE_HOME/puppeteer/fixture"
 run node --list --yes .
 run reclaim --only puppeteer --yes --list
 [[ -f node_modules/fixture && -f "$XDG_CACHE_HOME/puppeteer/fixture" ]]
+
+# Removing a target must preserve its parent, including unusual path names.
+parent=$'multi\nline'
+mkdir -p "$parent/node_modules"
+touch "$parent/keep"
+run node --yes .
+[[ ! -e node_modules && ! -e "$parent/node_modules" && -f "$parent/keep" ]]
+
+# Exercise failure reporting without depending on the test runner's privileges.
+mkdir -p node_modules "$fixture/refuse-removal"
+printf '#!/bin/sh\nexit 1\n' > "$fixture/refuse-removal/rm"
+chmod +x "$fixture/refuse-removal/rm"
+if PATH="$fixture/refuse-removal:$PATH" run node --yes . 2>/dev/null; then
+  exit 1
+else
+  [[ $? == 1 && -d node_modules ]]
+fi

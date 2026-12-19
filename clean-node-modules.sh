@@ -20,10 +20,8 @@ set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/lib/common.sh"
 DEVCTL_SELF="$0"
 
-DELETE=0
 LIST_ONLY=0
 WITH_CACHE=0
-QUIET=0
 ROOTS=()
 
 while [ $# -gt 0 ]; do
@@ -46,11 +44,11 @@ done
 
 PRUNE=( -name .git -o -name .Trash -o -name Trash -o -name .cache -o -name .npm )
 
-mapfile -t DIRS < <(
+mapfile -d '' -t DIRS < <(
   for root in "${ROOTS[@]}"; do
     find "$root" \( "${PRUNE[@]}" \) -prune -o \
-      \( -type d -name node_modules -prune -print \) 2>/dev/null
-  done | sort -u
+      \( -type d -name node_modules -prune -print0 \) 2>/dev/null
+  done | sort -zu
 )
 
 # Optional npm cache target.
@@ -60,7 +58,7 @@ if [ $WITH_CACHE -eq 1 ] && [ -d "$HOME/.npm/_cacache" ]; then
 fi
 
 if [ ${#DIRS[@]} -eq 0 ] && [ ${#EXTRA[@]} -eq 0 ]; then
-  [ $QUIET -eq 0 ] && echo "No node_modules directories found."
+  [ $DEVCTL_QUIET -eq 0 ] && echo "No node_modules directories found."
   exit 0
 fi
 
@@ -76,7 +74,7 @@ report_one() {
     total_kb=$((total_kb + kb))
     printf '%10s  %s  %s\n' "$(humanize_kb "$kb")" "[$label]" "$d"
   fi
-  if [ $DELETE -eq 1 ]; then
+  if [ $DEVCTL_YES -eq 1 ]; then
     if remove_path "$d" "$label"; then removed=$((removed+1)); else failed=$((failed+1)); fi
   fi
 }
@@ -84,12 +82,12 @@ report_one() {
 for d in "${DIRS[@]}"; do report_one "$d" node_modules; done
 for d in "${EXTRA[@]}"; do report_one "$d" npm-cache; done
 
-if [ $QUIET -eq 0 ] && [ $LIST_ONLY -eq 0 ]; then
+if [ $DEVCTL_QUIET -eq 0 ] && [ $LIST_ONLY -eq 0 ]; then
   echo
   printf 'Found %d node_modules dir(s)' "${#DIRS[@]}"
   [ ${#EXTRA[@]} -gt 0 ] && printf ' + npm cache'
   printf ', %s total.\n' "$(humanize_kb "$total_kb")"
-  if [ $DELETE -eq 1 ]; then
+  if [ $DEVCTL_YES -eq 1 ]; then
     echo "Removed: $removed   Failed: $failed"
     devctl_log "clean-node-modules --yes: $removed removed, $failed failed, $(humanize_kb "$total_kb")"
   else
