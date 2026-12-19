@@ -229,3 +229,15 @@ LICENSE                  MIT license
 ## Development
 
 Run `bash tests/smoke.sh` from the checkout. CI also runs Bash syntax checks and ShellCheck on every tracked Bash script. ShellCheck errors fail CI. Style, informational and warning diagnostics are advisory.
+
+## Contributing
+
+Bug reports, new tools and fixes are welcome. The [contribution guide](CONTRIBUTING.md) covers issue reports, local checks and pull requests.
+
+## Security
+
+Report suspected vulnerabilities privately to the maintainer. The [security policy](SECURITY.md) gives the contact address and explains what to include.
+
+## License
+
+devctl is distributed under the [MIT License](LICENSE).
