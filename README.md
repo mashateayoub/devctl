@@ -1,218 +1,126 @@
 # devctl
 
-[![CI](https://github.com/mashateayoub/devctl/actions/workflows/ci.yml/badge.svg)](https://github.com/mashateayoub/devctl/actions/workflows/ci.yml) · [MIT license](LICENSE)
+**Inspect and maintain a Linux development machine from your terminal.**
 
-Twenty Bash tools for a Linux development machine. Start with a disk and repository overview, trace a slow shell, check a staged commit, or find which process holds a port. Run each tool directly or choose it from the `fzf` menu.
+[![Latest release](https://img.shields.io/github/v/release/mashateayoub/devctl)](https://github.com/mashateayoub/devctl/releases/latest)
+[![CI](https://github.com/mashateayoub/devctl/actions/workflows/ci.yml/badge.svg)](https://github.com/mashateayoub/devctl/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+[Install](#install) · [Common tasks](#common-tasks) · [All commands](#command-reference) · [Contributing](#contributing)
+
+Run `devctl status` to see where disk space is going and what is running. Use the same CLI to diagnose a failing connection, scan staged changes, or preview a cleanup.
+
+For example, run `devctl node .` from a workspace to size its dependency directories before removing them. This output comes from a disposable workspace.
+
+```console
+$ devctl node .
+      25MB  [node_modules]  /tmp/devctl-demo/api/node_modules
+      49MB  [node_modules]  /tmp/devctl-demo/web/node_modules
+
+Found 2 node_modules dir(s), 73MB total.
+Dry run — nothing deleted. Re-run with --yes to remove them.
+```
 
 ## Install
 
 Use Linux with Bash 5+, GNU coreutils, findutils, awk and Git. Individual commands use additional programs including Docker, OpenSSL, curl, tar and iproute2 (`ss`). Install `fzf` for the interactive menu.
 
 ```bash
-git clone https://github.com/mashateayoub/devctl.git "$HOME/.local/share/devctl"
+git clone --branch v1.0.1 https://github.com/mashateayoub/devctl.git "$HOME/.local/share/devctl"
 mkdir -p "$HOME/.local/bin"
 ln -s "$HOME/.local/share/devctl/devctl" "$HOME/.local/bin/devctl"
 export PATH="$HOME/.local/bin:$PATH"
-devctl status --short
+devctl --version
 ```
 
-Add the PATH line to your shell startup file for future sessions. Run `devctl help` to list commands and `devctl <alias> --help` for the full flag reference.
+Add the PATH line to your shell startup file for future sessions. The example installs the v1.0.1 tag. Use the tag from the [releases page](https://github.com/mashateayoub/devctl/releases) to select a different version.
 
-## Commands
+## Common tasks
 
-| Alias | Executable | Example |
-|---|---|---|
-| `status` | `devstatus` | `devctl status --short` |
-| `doctor` | `devdoctor` | `devctl doctor --only git,docker` |
-| `net` | `netcheck` | `devctl net --http registry.npmjs.org` |
-| `bench` | `shellbench` | `devctl bench --shell bash --trace` |
-| `big` | `bigfiles` | `devctl big --min 500M` |
-| `dupes` | `dupes` | `devctl dupes --top 10` |
-| `stale` | `stale-repos` | `devctl stale --days 90` |
-| `audit` | `git-audit` | `devctl audit --json .` |
-| `secrets` | `secretscan` | `devctl secrets --staged` |
-| `guard` | `guard` | `devctl guard --max-size 2M` |
-| `wait` | `waitfor` | `devctl wait --port 5432 --timeout 10` |
-| `env` | `envdiff` | `devctl env --strict` |
-| `proj` | `project` | `devctl proj --print devctl` |
-| `log` | `devlog` | `devctl log --since 1d --summary` |
-| `docker` | `docker-janitor.sh` | `devctl docker --all` |
-| `reclaim` | `reclaim.sh` | `devctl reclaim --only npm,pip` |
-| `node` | `clean-node-modules.sh` | `devctl node --list .` |
-| `repos` | `repos.sh` | `devctl repos --dirty` |
-| `ports` | `ports.sh` | `devctl ports --quiet` |
-| `backup` | `backup-config.sh` | `devctl backup --list` |
-
-### `devstatus`
-
-Use the compact dashboard to check disk, Docker, cache, repository and port totals before investigating a single category.
+### Find what filled the disk
 
 ```bash
 devctl status --short
-```
-
-### `devdoctor`
-
-Select checks with `--only`. A failed check exits 1 and includes a suggested fix.
-
-```bash
-devctl doctor --only git,docker
-```
-
-### `netcheck`
-
-Check DNS, TCP and TLS in order. Add `--http` to see the HTTPS response, especially when comparing direct connections with a proxy.
-
-```bash
-devctl net --http registry.npmjs.org
-```
-
-### `shellbench`
-
-Compare median and p95 startup time. The extra trace pass ranks sourced files so you can identify a slow shell configuration.
-
-```bash
-devctl bench --shell bash --trace
-```
-
-### `bigfiles`
-
-List files at least 500 MiB in size. Narrow the report with `--root` or `--older-than 90d`.
-
-```bash
 devctl big --min 500M
+devctl reclaim
+devctl docker
 ```
 
-### `dupes`
+The first two commands show disk usage and large files. The last two preview package-cache and Docker cleanup. Add `--yes` to the cleanup command you choose after reviewing its candidates.
 
-Rank identical file groups by wasted bytes. The report leaves the choice of which copy to keep to you.
+### Diagnose a broken dev environment
 
 ```bash
-devctl dupes --top 10
+devctl doctor
+devctl net --timeout 3 --http registry.npmjs.org
 ```
 
-### `stale-repos`
+Start with the machine checks, then compare DNS, TCP, TLS and HTTPS results for the host that fails. The timeout applies to each step.
 
-Find repositories with old commits, large Git directories or remote problems. Remote reachability checks may use the network.
+### Check a commit before pushing
 
 ```bash
-devctl stale --days 90
+devctl guard
 ```
 
-### `git-audit`
+Run this after staging changes. To run the same checks at every commit, install the repository hook with `devctl guard --install`. Remove it with `devctl guard --uninstall`.
 
-Audit the current repository for unpushed work, tracked junk and large blobs. High-severity findings exit 1.
+## Command reference
+
+Run `devctl help` to list all 20 tools or `devctl <alias> --help` to see options. With `fzf` installed, run `devctl` and select a tool from the menu.
+
+### Machine and network
+
+| Alias | Executable | Example | Purpose |
+| --- | --- | --- | --- |
+| `status` | `devstatus` | `devctl status --short` | Disk, Docker, caches, repositories and listening ports. |
+| `doctor` | `devdoctor` | `devctl doctor --only git,docker` | Check machine readiness and get a suggested fix for failed checks. |
+| `net` | `netcheck` | `devctl net --http registry.npmjs.org` | Diagnose DNS, TCP and TLS. Add HTTP status with `--http`. |
+| `bench` | `shellbench` | `devctl bench --shell bash --trace` | Measure median and p95 shell startup and identify slow sourced files. |
+| `ports` | `ports.sh` | `devctl ports --quiet` | Identify listening sockets and their owning processes. |
+
+### Disk and cleanup
+
+| Alias | Executable | Example | Purpose |
+| --- | --- | --- | --- |
+| `big` | `bigfiles` | `devctl big --min 500M` | Find large files by size, age or scan root. |
+| `dupes` | `dupes` | `devctl dupes --top 10` | Rank duplicate files by wasted space. |
+| `docker` | `docker-janitor.sh` | `devctl docker --all` | Preview reclaimable Docker containers, images and build cache. |
+| `reclaim` | `reclaim.sh` | `devctl reclaim --only npm,pip` | Preview npm, pnpm, uv, pip, Playwright and Puppeteer cache sizes. |
+| `node` | `clean-node-modules.sh` | `devctl node --list .` | List dependency directories under a given path. |
+| `backup` | `backup-config.sh` | `devctl backup --list` | List dated snapshots of shell and tool configuration. |
+
+### Git and staged changes
+
+| Alias | Executable | Example | Purpose |
+| --- | --- | --- | --- |
+| `repos` | `repos.sh` | `devctl repos --dirty` | Inspect branch and working-tree status across repositories. |
+| `stale` | `stale-repos` | `devctl stale --days 90` | Find old repositories, large Git directories and unreachable remotes. |
+| `audit` | `git-audit` | `devctl audit --json .` | Audit unpushed work, tracked junk and large Git objects. |
+| `secrets` | `secretscan` | `devctl secrets --staged` | Detect known secret patterns in staged changes. Findings omit secret values. |
+| `guard` | `guard` | `devctl guard --max-size 2M` | Check staged files for secrets, oversized files, conflict markers and debug statements. |
+
+### Daily workflow
+
+| Alias | Executable | Example | Purpose |
+| --- | --- | --- | --- |
+| `wait` | `waitfor` | `devctl wait --port 5432 --timeout 10` | Wait for a port, HTTP endpoint or file before continuing. |
+| `env` | `envdiff` | `devctl env --strict` | Compare environment key names. Strict mode exits 1 when files drift. |
+| `proj` | `project` | `devctl proj --print devctl` | Find a repository and print its path. |
+| `log` | `devlog` | `devctl log --since 1d --summary` | Summarize recorded activity by tool and time range. |
+
+To change directories to a matching Git repository in your current shell:
 
 ```bash
-devctl audit --json .
+dir=$(devctl proj --print devctl) && cd -- "$dir"
 ```
-
-### `secretscan`
-
-Check staged changes for recognized secret patterns. Findings identify a file, line and pattern and exit 1.
-
-```bash
-devctl secrets --staged
-```
-
-### `guard`
-
-Check staged changes for secrets, conflict markers, debug statements and oversized files. Set the file size limit to match the repository.
-
-```bash
-devctl guard --max-size 2M
-```
-
-### `waitfor`
-
-Wait for PostgreSQL to accept a TCP connection. A timeout exits 1. Use `--http URL` when readiness depends on an HTTP response.
-
-```bash
-devctl wait --port 5432 --timeout 10
-```
-
-### `envdiff`
-
-Compare key names in the current directory’s `.env` and `.env.example`. Strict mode exits 1 on drift.
-
-```bash
-devctl env --strict
-```
-
-### `project`
-
-Print the best matching repository path. To jump in your current shell, use `dir=$(devctl proj --print devctl) && cd -- "$dir"`.
-
-```bash
-devctl proj --print devctl
-```
-
-### `devlog`
-
-Summarize logged activity by tool over the last day. Add `--tool docker` to narrow the report.
-
-```bash
-devctl log --since 1d --summary
-```
-
-### `docker-janitor.sh`
-
-Preview pruning stopped containers, dangling images and the full builder cache. Add `--yes` to execute. Volume pruning requires the additional `--volumes` flag and can remove database data.
-
-```bash
-devctl docker --all
-```
-
-### `reclaim.sh`
-
-Measure selected package caches. Remove the filter to include pnpm, uv, Playwright and Puppeteer as well.
-
-```bash
-devctl reclaim --only npm,pip
-```
-
-### `clean-node-modules.sh`
-
-List dependency directories under the current project. Run without `--list` to estimate their size before choosing whether to delete them with `--yes`.
-
-```bash
-devctl node --list .
-```
-
-### `repos.sh`
-
-Show repositories with working-tree changes. Use `--unpushed` to focus on commits ahead of their upstream.
-
-```bash
-devctl repos --dirty
-```
-
-### `ports.sh`
-
-Inspect listening sockets and their owning processes. To stop a listener, use `--kill PORT` and confirm the displayed process.
-
-```bash
-devctl ports --quiet
-```
-
-### `backup-config.sh`
-
-List dated configuration snapshots. Run without flags to preview the next archive, then use `--yes` to write and rotate backups. Archives can include credentials from your dotfiles.
-
-```bash
-devctl backup --list
-```
-
-## Recipes
-
-- **New machine.** Run `devctl doctor` to check PATH, Git, SSH, disk and Docker. Recheck an individual result with `devctl doctor --only git`.
-- **Disk full.** Run `devctl big --min 500M`, then `devctl reclaim` and `devctl docker`. Review the candidates and rerun the chosen cleanup with `--yes`.
-- **Safe commit.** After staging changes, run `devctl guard`. To run the check on future commits in this repository, use `devctl guard --install`. Remove the managed hook with `devctl guard --uninstall`.
-- **Flaky network.** Run `devctl net --timeout 3 --http registry.npmjs.org` and inspect the first failing layer. The timeout applies per step.
 
 ## Safety and configuration
 
-Cleanup commands preview changes by default. Hook installation and removal take effect through their explicit flags. Port termination prompts before sending a signal. Tools run with your account’s permissions. Activity is recorded in `$XDG_STATE_HOME/devctl.log`, defaulting to `~/.local/state/devctl.log`. Set `DEVCTL_LOG` to override the file or `DEVCTL_BACKUP_DIR` to change the archive directory.
+- **Cleanup.** Review the preview before using `--yes`. The node and cache cleaners keep `--list` read-only. Docker volume pruning requires `--volumes` and can delete unused database volumes.
+- **Hooks and processes.** `guard --install` and `guard --uninstall` modify the repository’s pre-commit hook. `ports --kill PORT` asks for confirmation before signaling the selected process.
+- **Backups.** `backup --yes` creates a dated archive and rotates older backups. Archives can contain credentials from dotfiles. Set `DEVCTL_BACKUP_DIR` to change the destination from `~/backups`.
+- **Activity log.** Commands that log activity use `$XDG_STATE_HOME/devctl.log`, with `~/.local/state/devctl.log` as the default. Set `DEVCTL_LOG` to override the log location.
 
 ## Project layout
 
@@ -232,7 +140,7 @@ Run `bash tests/smoke.sh` from the checkout. CI also runs Bash syntax checks and
 
 ## Contributing
 
-Bug reports, new tools and fixes are welcome. The [contribution guide](CONTRIBUTING.md) covers issue reports, local checks and pull requests.
+Bug reports, new tools and fixes are welcome. The [contribution guide](CONTRIBUTING.md) covers issue reports, local checks, pull requests and [release versioning](CONTRIBUTING.md#release-strategy).
 
 ## Security
 
