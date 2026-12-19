@@ -1,10 +1,25 @@
 # devctl
 
-[![CI](https://github.com/mashateayoub/devctl/actions/workflows/ci.yml/badge.svg)](https://github.com/mashateayoub/devctl/actions/workflows/ci.yml) · [MIT license](LICENSE)
+**Inspect and maintain a Linux development machine from your terminal.**
 
-**A Bash command center for Linux development machines.** Diagnose a slow shell or flaky connection, preview disk cleanup, and check staged changes from one CLI. Run commands directly or browse all 20 tools in the optional `fzf` menu.
+[![Latest release](https://img.shields.io/github/v/release/mashateayoub/devctl)](https://github.com/mashateayoub/devctl/releases/latest)
+[![CI](https://github.com/mashateayoub/devctl/actions/workflows/ci.yml/badge.svg)](https://github.com/mashateayoub/devctl/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Install](#install) · [Command reference](#commands) · [Recipes](#recipes) · [Releases](https://github.com/mashateayoub/devctl/releases)
+[Install](#install) · [Common tasks](#common-tasks) · [All commands](#command-reference) · [Contributing](#contributing)
+
+Run `devctl status` to see where disk space is going and what is running. Use the same CLI to diagnose a failing connection, scan staged changes, or preview a cleanup.
+
+For example, run `devctl node .` from a workspace to size its dependency directories before removing them. This output comes from a disposable workspace.
+
+```console
+$ devctl node .
+      25MB  [node_modules]  /tmp/devctl-demo/api/node_modules
+      49MB  [node_modules]  /tmp/devctl-demo/web/node_modules
+
+Found 2 node_modules dir(s), 73MB total.
+Dry run — nothing deleted. Re-run with --yes to remove them.
+```
 
 ## Install
 
@@ -20,18 +35,39 @@ devctl --version
 
 Add the PATH line to your shell startup file for future sessions. The example installs the v1.0.1 tag. Use the tag from the [releases page](https://github.com/mashateayoub/devctl/releases) to select a different version.
 
-## Quick start
+## Common tasks
+
+### Find what filled the disk
 
 ```bash
-devctl status --short    # disk, caches, Git repositories and ports
-devctl doctor            # machine readiness checks
-devctl help              # list every alias and executable
-devctl                   # open the menu when fzf is installed
+devctl status --short
+devctl big --min 500M
+devctl reclaim
+devctl docker
 ```
 
-## Commands
+The first two commands show disk usage and large files. The last two preview package-cache and Docker cleanup. Add `--yes` to the cleanup command you choose after reviewing its candidates.
 
-Every alias accepts `--help` for its full flag reference.
+### Diagnose a broken dev environment
+
+```bash
+devctl doctor
+devctl net --timeout 3 --http registry.npmjs.org
+```
+
+Start with the machine checks, then compare DNS, TCP, TLS and HTTPS results for the host that fails. The timeout applies to each step.
+
+### Check a commit before pushing
+
+```bash
+devctl guard
+```
+
+Run this after staging changes. To run the same checks at every commit, install the repository hook with `devctl guard --install`. Remove it with `devctl guard --uninstall`.
+
+## Command reference
+
+Run `devctl help` to list all 20 tools or `devctl <alias> --help` to see options. With `fzf` installed, run `devctl` and select a tool from the menu.
 
 ### Machine and network
 
@@ -73,13 +109,11 @@ Every alias accepts `--help` for its full flag reference.
 | `proj` | `project` | `devctl proj --print devctl` | Find a repository and print its path. |
 | `log` | `devlog` | `devctl log --since 1d --summary` | Summarize recorded activity by tool and time range. |
 
-## Recipes
+To change directories to a matching Git repository in your current shell:
 
-- **New machine.** Run `devctl doctor` to check PATH, Git, SSH, disk and Docker. Recheck an individual result with `devctl doctor --only git`.
-- **Disk full.** Run `devctl big --min 500M`, then `devctl reclaim` and `devctl docker`. Review the candidates and rerun the chosen cleanup with `--yes`.
-- **Safe commit.** After staging changes, run `devctl guard`. To run the check on future commits in this repository, use `devctl guard --install`. Remove the managed hook with `devctl guard --uninstall`.
-- **Jump to a repository.** Use `dir=$(devctl proj --print devctl) && cd -- "$dir"` to change directories in the current shell.
-- **Flaky network.** Run `devctl net --timeout 3 --http registry.npmjs.org` and inspect the first failing layer. The timeout applies per step.
+```bash
+dir=$(devctl proj --print devctl) && cd -- "$dir"
+```
 
 ## Safety and configuration
 
