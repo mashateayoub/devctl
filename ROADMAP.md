@@ -52,14 +52,16 @@ Every new tool keeps the same contract: read-only by default, `--yes` to act, no
 
 ### v1.0 — Ship it
 
-- [ ] Wire every tool into `devctl` menu, `help`, and `resolve_tool`; refresh README and this roadmap. → [#14](https://github.com/mashateayoub/devctl/issues/14)
+- [x] Wire every tool into `devctl` menu, `help`, and `resolve_tool`; refresh README and this roadmap. → [#14](https://github.com/mashateayoub/devctl/issues/14)
   → Verify: `devctl --print-entries` lists all tools; `devctl <tool> --help` works for each.
-- [ ] CI: shellcheck plus smoke tests on push, and `devctl --version`. → [#15](https://github.com/mashateayoub/devctl/issues/15)
+- [x] CI: shellcheck plus smoke tests on push, and `devctl --version`. → [#15](https://github.com/mashateayoub/devctl/issues/15)
   → Verify: the workflow is green; `shellcheck devctl devstatus *.sh lib/common.sh` is clean.
+
+- [x] Document each tool and four troubleshooting recipes. → [#16](https://github.com/mashateayoub/devctl/issues/16)
 
 ## Done When
 
-- [ ] All twelve new tools are merged, each with `--help`, dry-run default, and a passing `→ Verify` check.
-- [ ] `devctl` exposes all twenty tools; the README documents each with one example.
+- [ ] All thirteen new tools are merged, each with `--help`, dry-run default, and a passing `→ Verify` check.
+- [x] `devctl` exposes all twenty tools; the README documents each with one example.
 - [ ] CI runs shellcheck and smoke tests on every push.
 - [ ] `v1.0.0` is tagged and released.

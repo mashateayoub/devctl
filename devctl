@@ -2,37 +2,40 @@
 # devctl — one menu for the dev command center in ~/bin.
 #
 # Usage:
-#   devctl                     # fzf menu of the 8 tools with live status header
+#   devctl                     # fzf menu of all twenty tools
 #   devctl <tool> [args...]    # run a tool directly; flags pass straight through
 #   devctl help                # list every tool and what it does
+#   devctl --version           # print version and project URL
 #
-# Tool names (all accepted):
-#   status  / devstatus              dashboard: disk, docker, caches, repos, ports
-#   docker  / docker-janitor.sh      docker prune: build cache, images, containers
-#   reclaim / reclaim.sh             package caches: npm, pnpm, uv, pip, pw, pup
-#   node    / clean-node-modules.sh  node_modules dirs
-#   repos   / repos.sh               repo status: branch, dirty, ahead/behind
-#   ports   / ports.sh               listening ports + owning process
-#   backup  / backup-config.sh       dotfiles + ~/bin tarball, keep last 5
-#
-# Safety: every tool is read-only unless you pass --yes. --help works everywhere.
-# From the menu, pick a tool and press Enter: it runs the dry run; you can type
-# extra flags (e.g. --yes) when prompted.
 set -uo pipefail
 
+DEVCTL_VERSION="v1.0.0"
+DEVCTL_URL="https://github.com/mashateayoub/devctl"
 DIR="$(dirname "$(readlink -f "$0")")"
 DEVCTL_SELF="$0"
 
 # Menu entries: alias <TAB> tool <TAB> description
 ENTRIES=(
   $'status\tdevstatus\tdashboard: disk, docker, caches, repos, ports'
+  $'doctor\tdevdoctor\tmachine health: tools, PATH, git, SSH, Docker'
+  $'net\tnetcheck\tDNS, TCP, TLS expiry and proxy for hosts'
+  $'bench\tshellbench\tshell startup timing and slow sourced files'
+  $'big\tbigfiles\tlargest files by size and age'
+  $'dupes\tdupes\tduplicate files ranked by wasted space'
+  $'stale\tstale-repos\tuntouched repos and oversized .git dirs'
+  $'audit\tgit-audit\tunpushed commits, detached HEAD, junk files'
+  $'secrets\tsecretscan\thigh-signal secret patterns in a tree'
+  $'guard\tguard\tpre-commit gate: secrets, large files, debug'
+  $'wait\twaitfor\tblock until a port, host, or URL is ready'
+  $'env\tenvdiff\tcompare .env with .env.example'
+  $'proj\tproject\tfuzzy repository jump list'
+  $'log\tdevlog\tquery the shared devctl log'
   $'docker\tdocker-janitor.sh\tdocker prune: build cache, images, containers'
   $'reclaim\treclaim.sh\tpackage caches: npm, pnpm, uv, pip, pw, pup'
   $'node\tclean-node-modules.sh\tnode_modules dirs (+ npm cache with --cache)'
   $'repos\trepos.sh\trepo status: branch, dirty, ahead/behind, last commit'
   $'ports\tports.sh\tlistening ports + owning process'
   $'backup\tbackup-config.sh\tdotfiles + ~/bin tarball, keep last 5'
-  $'help\tdispatcher\tshow every command, alias and flag'
 )
 
 usage() {
@@ -49,43 +52,38 @@ print_entries() {
 # Resolve <arg> to a script path; prints nothing if unknown.
 resolve_tool() {
   local name="$1"
-  case "$name" in
-    devctl|dispatcher|help) return 0 ;;
-    status|devstatus)         echo "$DIR/devstatus" ;;
-    docker|docker-janitor|docker-janitor.sh) echo "$DIR/docker-janitor.sh" ;;
-    reclaim|reclaim.sh)       echo "$DIR/reclaim.sh" ;;
-    node|clean-node-modules|clean-node-modules.sh) echo "$DIR/clean-node-modules.sh" ;;
-    repos|repos.sh)           echo "$DIR/repos.sh" ;;
-    ports|ports.sh)           echo "$DIR/ports.sh" ;;
-    backup|backup-config|backup-config.sh) echo "$DIR/backup-config.sh" ;;
-    *) return 1 ;;
-  esac
+  local alias script description
+  while IFS=$'\t' read -r alias script description; do
+    if [[ $name == "$alias" || $name == "$script" || $name == "${script%.sh}" ]]; then
+      printf '%s/%s\n' "$DIR" "$script"
+      return 0
+    fi
+  done < <(print_entries)
+  return 1
 }
 
 show_help() {
   usage
-  echo
-  if [ -x "$DIR/devstatus" ]; then "$DIR/devstatus" --short; else echo "(status unavailable)"; fi
-  echo
-  echo "Commands in $DIR:"
-  for t in devstatus docker-janitor.sh reclaim.sh clean-node-modules.sh repos.sh ports.sh backup-config.sh; do
-    printf '  %-24s (try: %s --help)\n' "$t" "$t"
-  done
-  printf '  %-24s %s\n' devctl 'this menu'
+  printf '\n%-9s %-23s %s\n' Alias Command Description
+  local alias script description
+  while IFS=$'\t' read -r alias script description; do
+    printf '%-9s %-23s %s\n' "$alias" "$script" "$description"
+  done < <(print_entries)
 }
 
 # ---------- direct passthrough ----------
 if [ $# -gt 0 ]; then
   cmd="$1"; shift
   case "$cmd" in
-    -h|--help) usage; exit 0 ;;
+    -h|--help) show_help; exit 0 ;;
+    --version|-V) echo "devctl $DEVCTL_VERSION ($DEVCTL_URL)"; exit 0 ;;
     help|dispatcher) show_help; exit 0 ;;
     --print-entries) print_entries; exit 0 ;;
   esac
-  tool="$(resolve_tool "$cmd")"
-  if [ -z "$tool" ]; then
-    # also accept a bare script name living in this directory
-    if [ -x "$DIR/$cmd" ] && [ -f "$DIR/$cmd" ]; then tool="$DIR/$cmd"; fi
+  if [ "$cmd" = "devctl" ]; then
+    tool="$DEVCTL_SELF"
+  else
+    tool="$(resolve_tool "$cmd")" || tool=""
   fi
   if [ -z "$tool" ]; then
     echo "devctl: unknown tool '$cmd' (try: devctl help)" >&2
@@ -104,11 +102,13 @@ if ! command -v fzf >/dev/null 2>&1; then
   exit 1
 fi
 
-STATUS="$("$DIR/devstatus" --short 2>/dev/null || echo 'status unavailable')"
-HEADER="$(printf 'live status\n%s\n\npick a tool — Enter runs its dry run (flags can follow)' "$STATUS")"
+HEADER="devctl — pick a tool (Enter selects a command)"
 
 CHOICE="$(
-  printf '%s\n' "${ENTRIES[@]}" |
+  {
+    printf '%s\n' "${ENTRIES[@]}"
+    printf '%s\n' $'help\tdispatcher\tshow every command, alias and flag'
+  } |
     fzf --ansi --delimiter='\t' --with-nth=1,2,3 \
         --header="$HEADER" --header-first \
         --prompt='devctl> ' \
@@ -125,8 +125,8 @@ if [ "$alias_name" = "help" ]; then
 fi
 
 tool="$(resolve_tool "$alias_name")"
-[ -n "$tool" ] || { echo "devctl: bad selection" >&2; exit 1; }
+[ -n "$tool" ] || { echo "devctl: bad selection" >&2; exit 2; }
 
-printf 'Run %s — extra args (empty = dry run, e.g. --yes, --help): ' "$(basename "$tool")"
+printf 'Run %s — extra args (empty = defaults, e.g. --yes, --help): ' "$(basename "$tool")"
 read -r -a extra || true
 exec "$tool" "${extra[@]}"
